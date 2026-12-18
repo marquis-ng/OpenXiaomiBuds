@@ -2,6 +2,7 @@
 
 mod about;
 mod audio;
+mod gestures;
 mod hero;
 mod noise;
 
@@ -14,13 +15,15 @@ use crate::state::{
 };
 use buds_protocol::commands::{
     DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, config_id,
+    encode_set_gesture_noise_cycle_value, encode_set_gesture_value,
     parse_bluetooth_info_96k_blocked, parse_commute_mode_with_cause, parse_custom_eq,
-    parse_firmware_versions, parse_noise_level, parse_notification_volume, parse_scene_value,
-    parse_serial_number, parse_spatial_audio_mode, parse_wear_status,
+    parse_firmware_versions, parse_gesture_noise_cycle, parse_gestures, parse_noise_level,
+    parse_notification_volume, parse_scene_value, parse_serial_number, parse_spatial_audio_mode,
+    parse_wear_status,
 };
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, NoiseMode, NotificationVolume,
-    SoundScene, SpatialAudioMode, SpatialConfig, WearStatus,
+    BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, GestureActionValue, GestureSide,
+    NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, WearStatus,
 };
 use buds_transport::PairedDevice;
 use windows_reactor::{
@@ -46,6 +49,7 @@ pub(crate) mod glyphs {
     pub const REFRESH: &str = "\u{E72C}";
     pub const EARBUDS: &str = "\u{E7F6}";
     pub const SOUND: &str = "\u{E8D6}";
+    pub const GESTURES: &str = "\u{E815}";
     pub const INFO: &str = "\u{E946}";
     pub const CHARGING: &str = "\u{E945}";
     pub const TRANSPARENCY: &str = "\u{E767}";
@@ -732,6 +736,12 @@ impl BudsDashboard {
             | AppMessage::SetHeadTracking(_)
             | AppMessage::SetVirtualSurround(_)
             | AppMessage::SetScene(_) => self.handle_audio_action(&msg, ctx),
+            AppMessage::SelectGestureSide(side) => {
+                self.state.active_gesture_side = side;
+            }
+            AppMessage::SetGesture { .. } | AppMessage::SetNoiseCycleMode { .. } => {
+                self.handle_gesture_action(&msg, ctx);
+            }
             AppMessage::DialogClosed(confirmed) => {
                 let Some(dialog) = self.state.pending_dialog.take() else {
                     return;
@@ -744,6 +754,86 @@ impl BudsDashboard {
                         self.handle_audio_action(&AppMessage::ResetCustomEq, ctx);
                     }
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_gesture_action(&mut self, msg: &AppMessage, ctx: &ComponentContext<Self>) {
+        match *msg {
+            AppMessage::SetGesture {
+                gesture,
+                side,
+                action,
+            } => {
+                if !self.state.can_write_config(config_id::GESTURE_REMAP) {
+                    return;
+                }
+                let Some(entry) = self
+                    .state
+                    .gestures
+                    .iter_mut()
+                    .find(|e| e.gesture == gesture)
+                else {
+                    return;
+                };
+                if entry.action_for(side).map(GestureActionValue::as_u8) == Some(action) {
+                    return;
+                }
+                let (left, right) = match side {
+                    GestureSide::Left => (Some(action), None),
+                    GestureSide::Right => (None, Some(action)),
+                };
+                let Ok(value) = encode_set_gesture_value(gesture, left, right) else {
+                    return;
+                };
+                entry.set_action(side, GestureActionValue::from_u8(action));
+                self.clear_banner();
+                self.send_worker(WorkerCommand::WriteConfig {
+                    config_id: config_id::GESTURE_REMAP,
+                    value,
+                });
+            }
+            AppMessage::SetNoiseCycleMode {
+                side,
+                mode,
+                enabled,
+            } => {
+                if !self.state.can_write_config(config_id::GESTURE_NOISE_CYCLE) {
+                    return;
+                }
+                let current = match side {
+                    GestureSide::Left => self.state.noise_cycle_left,
+                    GestureSide::Right => self.state.noise_cycle_right,
+                };
+                let Some(current) = current else {
+                    return;
+                };
+                let next = current.with_mode(mode, enabled);
+                if next.raw() == current.raw() {
+                    return;
+                }
+                if next.enabled_count() < 2 {
+                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                    self.show_banner(ctx, BannerSeverity::Warning, "Select at least two options");
+                    return;
+                }
+                let (left, right) = match side {
+                    GestureSide::Left => (Some(next), None),
+                    GestureSide::Right => (None, Some(next)),
+                };
+                let Ok(value) = encode_set_gesture_noise_cycle_value(left, right) else {
+                    return;
+                };
+                match side {
+                    GestureSide::Left => self.state.noise_cycle_left = Some(next),
+                    GestureSide::Right => self.state.noise_cycle_right = Some(next),
+                }
+                self.clear_banner();
+                self.send_worker(WorkerCommand::WriteConfig {
+                    config_id: config_id::GESTURE_NOISE_CYCLE,
+                    value,
+                });
             }
             _ => {}
         }
@@ -1230,6 +1320,7 @@ impl Component for BudsDashboard {
         let (tab_key, tab_title, tab_body) = match state.active_tab {
             ActiveTab::Noise => ("tab-noise", "Noise control", noise::render(state, ctx)),
             ActiveTab::Sound => ("tab-sound", "Sound", audio::render(state, ctx)),
+            ActiveTab::Gestures => ("tab-gestures", "Gestures", gestures::render(state, ctx)),
             ActiveTab::About => ("tab-about", "About earphones", about::render(state)),
         };
 
@@ -1449,6 +1540,29 @@ fn apply_config_update(
         config_id::SCENE_RENDERING => {
             if let Some(scene) = parse_scene_value(val) {
                 state.scene = scene;
+            }
+        }
+        config_id::GESTURE_REMAP => {
+            for entry in parse_gestures(val) {
+                if let Some(existing) = state
+                    .gestures
+                    .iter_mut()
+                    .find(|e| e.gesture == entry.gesture)
+                {
+                    existing.merge_from(entry);
+                } else {
+                    state.gestures.push(entry);
+                }
+            }
+        }
+        config_id::GESTURE_NOISE_CYCLE => {
+            if let Some((left, right)) = parse_gesture_noise_cycle(val) {
+                if let Some(l) = left {
+                    state.noise_cycle_left = Some(l);
+                }
+                if let Some(r) = right {
+                    state.noise_cycle_right = Some(r);
+                }
             }
         }
         config_id::FIRMWARE_VERSIONS => {

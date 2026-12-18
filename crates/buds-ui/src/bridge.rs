@@ -473,6 +473,8 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                 config_id::SPATIAL_AUDIO_CONFIG,
                 config_id::DOLBY_AUDIO_SPATIAL_MODE,
                 config_id::VIRTUAL_SURROUND,
+                config_id::GESTURE_REMAP,
+                config_id::GESTURE_NOISE_CYCLE,
                 config_id::SMART_DENOISE,
                 config_id::AUTO_NOISE,
                 config_id::ADAPTIVE_SENSE,
@@ -554,6 +556,22 @@ fn format_write_error(action: &str, wear_hint: &str, err: &TransportError) -> St
     }
 }
 
+fn format_config_write_error(config_id: u16, err: &TransportError) -> String {
+    match config_id {
+        config_id::GESTURE_REMAP => format_write_error(
+            "update gesture",
+            "make sure both earphones are connected and out of the case",
+            err,
+        ),
+        config_id::GESTURE_NOISE_CYCLE => format_write_error(
+            "update noise control cycle",
+            "select at least two modes with both earphones connected",
+            err,
+        ),
+        _ => format!("Couldn't apply setting ({err})"),
+    }
+}
+
 async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerCtx, on_msg: &F) {
     let r#gen = ctx.generation;
     match cmd {
@@ -608,9 +626,10 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         WorkerCommand::WriteConfig { config_id, value } => {
             if let Some(s) = ctx.session.as_mut() {
                 if let Err(err) = s.write_verified_config(config_id, value).await {
+                    let message = format_config_write_error(config_id, &err);
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
-                        message: format!("Couldn't apply setting ({err})"),
+                        message,
                     });
                 }
                 read_and_emit(s, r#gen, config_id, on_msg).await;

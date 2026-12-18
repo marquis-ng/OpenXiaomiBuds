@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FirmwareVersion, NoiseMode,
-    NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, WearStatus,
+    BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FirmwareVersion, GestureEntry,
+    GestureSide, GestureType, NoiseCycleMask, NoiseMode, NotificationVolume, SoundScene,
+    SpatialAudioMode, SpatialConfig, WearStatus,
 };
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ pub enum ActiveTab {
     #[default]
     Noise,
     Sound,
+    Gestures,
     About,
 }
 
@@ -170,6 +172,12 @@ pub struct AppState {
     pub adaptive_volume: bool,
     pub enhanced_sound: bool,
 
+    // Gestures & long-press noise control cycle
+    pub active_gesture_side: GestureSide,
+    pub gestures: Vec<GestureEntry>,
+    pub noise_cycle_left: Option<NoiseCycleMask>,
+    pub noise_cycle_right: Option<NoiseCycleMask>,
+
     pub pending_dialog: Option<ConfirmDialog>,
     /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
     pub toggle_revert_gen: u64,
@@ -223,6 +231,10 @@ impl Default for AppState {
             notification_volume: None,
             adaptive_volume: false,
             enhanced_sound: false,
+            active_gesture_side: GestureSide::Left,
+            gestures: Vec::new(),
+            noise_cycle_left: None,
+            noise_cycle_right: None,
             pending_dialog: None,
             toggle_revert_gen: 0,
             initial_focus_sink_active: true,
@@ -295,6 +307,9 @@ impl AppState {
         self.notification_volume = None;
         self.adaptive_volume = false;
         self.enhanced_sound = false;
+        self.gestures.clear();
+        self.noise_cycle_left = None;
+        self.noise_cycle_right = None;
         self.pending_dialog = None;
     }
 
@@ -429,6 +444,17 @@ pub enum AppMessage {
     SetVirtualSurround(bool),
     SetScene(Option<SoundScene>),
     SetNotificationVolume(u8),
+    SelectGestureSide(GestureSide),
+    SetGesture {
+        gesture: GestureType,
+        side: GestureSide,
+        action: u8,
+    },
+    SetNoiseCycleMode {
+        side: GestureSide,
+        mode: NoiseMode,
+        enabled: bool,
+    },
     DialogClosed(bool),
 
     // Background worker -> UI events
