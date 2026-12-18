@@ -147,6 +147,12 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
             ctx.message(AppMessage::SelectTab(ActiveTab::Gestures)),
         ),
         nav_item(
+            glyphs::SETTINGS,
+            "Settings",
+            state.active_tab == ActiveTab::Settings,
+            ctx.message(AppMessage::SelectTab(ActiveTab::Settings)),
+        ),
+        nav_item(
             glyphs::INFO,
             "About earphones",
             state.active_tab == ActiveTab::About,

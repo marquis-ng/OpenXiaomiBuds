@@ -10,7 +10,8 @@ use buds_protocol::commands::{
     encode_select_custom_eq_mode, encode_set_custom_eq_value, parse_bluetooth_info_96k_blocked,
 };
 use buds_protocol::models::{
-    CommuteMode, EqBand, EqPreset, NoiseMode, SoundScene, SpatialAudioMode, SpatialConfig,
+    CommuteMode, EqBand, EqPreset, FindTarget, NoiseMode, SoundScene, SpatialAudioMode,
+    SpatialConfig, VoiceDetectionMode,
 };
 use buds_transport::ble_adv::PassiveAdvertWatcher;
 use buds_transport::ble_gatt::list_paired_devices;
@@ -46,11 +47,14 @@ pub enum WorkerCommand {
         mode: NoiseMode,
         level: u8,
     },
+    SetWearDetection(bool),
     WriteConfig {
         config_id: u16,
         value: Vec<u8>,
     },
+    SetVoiceDetection(VoiceDetectionMode),
     SetNotificationVolume(u8),
+    SetFindDevice(Option<FindTarget>),
     SetEqPreset(EqPreset),
     PreviewCustomEq(Vec<EqBand>),
     SaveCustomEq(Vec<EqBand>),
@@ -65,6 +69,10 @@ pub enum WorkerCommand {
     SetVirtualSurround(bool),
     SetSpatialAudioMode(SpatialAudioMode),
     SetScene(Option<SoundScene>),
+    RenameDevice {
+        name: String,
+        previous_name: String,
+    },
     Shutdown,
 }
 
@@ -150,8 +158,8 @@ impl BluetoothBridge {
 
 impl Drop for BluetoothBridge {
     fn drop(&mut self) {
-        // Signal the worker to close Bluetooth handles quietly,
-        // waiting briefly (bounded) so shutdown flushes without risking a UI-thread hang.
+        // Signal the worker to stop any active ringing and close Bluetooth handles quietly,
+        // waiting briefly (bounded) so stop packets flush without risking a UI-thread hang.
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(done_rx) = self.shutdown_done_rx.take() {
             let _ = done_rx.recv_timeout(Duration::from_millis(700));
@@ -197,6 +205,7 @@ struct WorkerCtx {
     session: Option<BudsSession>,
     generation: u64,
     latest_connect_gen: Arc<AtomicU64>,
+    active_find_target: Option<FindTarget>,
     evt_tx: mpsc::UnboundedSender<SessionEvent>,
     evt_rx: mpsc::UnboundedReceiver<SessionEvent>,
 }
@@ -214,6 +223,7 @@ async fn run_worker_loop<F>(
         session: None,
         generation: 0,
         latest_connect_gen,
+        active_find_target: None,
         evt_tx,
         evt_rx,
     };
@@ -331,6 +341,7 @@ async fn run_worker_loop<F>(
                 if let Err(err) = res {
                     tracing::warn!(%err, "control link closed while idle");
                     ctx.session = None;
+                    ctx.active_find_target = None;
                     pending_noise.clear();
                     pending_eq_preview.clear();
                     pending_eq_save.clear();
@@ -426,6 +437,7 @@ async fn read_run_info_and_emit<F: Fn(AppMessage)>(
         Ok(run_info) => {
             on_msg(AppMessage::RunInfoLoaded {
                 generation,
+                wear_detection: run_info.wear_detection_enabled(),
                 anc_mode: run_info.anc_status.and_then(NoiseMode::from_u8),
                 edr_address: run_info.edr_address,
                 ble_address: run_info.ble_address,
@@ -444,6 +456,7 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
 ) {
     let prev_gen = ctx.generation;
     ctx.generation = generation;
+    ctx.active_find_target = None;
     if let Some(prev) = ctx.session.take() {
         prev.close_quiet().await;
         drain_session_events(prev_gen, &mut ctx.evt_rx, on_msg);
@@ -467,6 +480,7 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             let probe_ids = [
                 config_id::NOISE_LEVEL,
                 config_id::WEAR_STATUS,
+                config_id::FIND_DEVICE,
                 config_id::BLUETOOTH_INFO,
                 config_id::EQ_PRESET,
                 config_id::CUSTOM_EQ,
@@ -475,6 +489,11 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                 config_id::VIRTUAL_SURROUND,
                 config_id::GESTURE_REMAP,
                 config_id::GESTURE_NOISE_CYCLE,
+                config_id::AUTO_ANSWER_PHONE,
+                config_id::VOICE_DETECTION,
+                config_id::DUAL_CONNECTION,
+                config_id::DUAL_SYNC_STATUS,
+                config_id::LOW_LATENCY,
                 config_id::SMART_DENOISE,
                 config_id::AUTO_NOISE,
                 config_id::ADAPTIVE_SENSE,
@@ -558,6 +577,11 @@ fn format_write_error(action: &str, wear_hint: &str, err: &TransportError) -> St
 
 fn format_config_write_error(config_id: u16, err: &TransportError) -> String {
     match config_id {
+        config_id::LOW_LATENCY => format_write_error(
+            "update Low latency",
+            "end any active call or HFP audio session first",
+            err,
+        ),
         config_id::GESTURE_REMAP => format_write_error(
             "update gesture",
             "make sure both earphones are connected and out of the case",
@@ -572,6 +596,7 @@ fn format_config_write_error(config_id: u16, err: &TransportError) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerCtx, on_msg: &F) {
     let r#gen = ctx.generation;
     match cmd {
@@ -623,6 +648,17 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
             }
         }
+        WorkerCommand::SetWearDetection(enabled) => {
+            if let Some(s) = ctx.session.as_mut() {
+                if let Err(err) = s.set_wear_detection(enabled).await {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format!("Couldn't update In-ear detection ({err})"),
+                    });
+                }
+                read_run_info_and_emit(s, r#gen, on_msg).await;
+            }
+        }
         WorkerCommand::WriteConfig { config_id, value } => {
             if let Some(s) = ctx.session.as_mut() {
                 if let Err(err) = s.write_verified_config(config_id, value).await {
@@ -633,6 +669,20 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                     });
                 }
                 read_and_emit(s, r#gen, config_id, on_msg).await;
+            }
+        }
+        WorkerCommand::SetVoiceDetection(mode) => {
+            if let Some(s) = ctx.session.as_mut() {
+                if let Err(err) = s
+                    .write_verified_config(config_id::VOICE_DETECTION, mode.to_wire().to_vec())
+                    .await
+                {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format!("Couldn't update Voice detection ({err})"),
+                    });
+                }
+                read_and_emit(s, r#gen, config_id::VOICE_DETECTION, on_msg).await;
             }
         }
         WorkerCommand::SetNotificationVolume(vol) => {
@@ -649,6 +699,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 read_and_emit(s, r#gen, config_id::NOTIFICATION_VOLUME, on_msg).await;
             }
         }
+        WorkerCommand::SetFindDevice(target) => apply_find_device(target, ctx, on_msg).await,
         WorkerCommand::SetCommuteMode(_)
         | WorkerCommand::SetEqPreset(_)
         | WorkerCommand::PreviewCustomEq(_)
@@ -657,9 +708,16 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         | WorkerCommand::SetSpatial { .. }
         | WorkerCommand::SetVirtualSurround(_)
         | WorkerCommand::SetSpatialAudioMode(_)
-        | WorkerCommand::SetScene(_) => {
+        | WorkerCommand::SetScene(_)
+        | WorkerCommand::RenameDevice { .. } => {
             if let Some(s) = ctx.session.as_mut() {
                 handle_audio_command(cmd, s, r#gen, on_msg).await;
+            } else if let WorkerCommand::RenameDevice { previous_name, .. } = cmd {
+                on_msg(AppMessage::DeviceRenameFailed {
+                    generation: r#gen,
+                    previous_name,
+                    reason: "Earphones disconnected before rename could be saved".to_string(),
+                });
             }
         }
         WorkerCommand::Shutdown => {}
@@ -821,6 +879,25 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
             }
             read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
         }
+        WorkerCommand::RenameDevice {
+            name,
+            previous_name,
+        } => match s.set_device_name(&name).await {
+            Ok(()) => {
+                on_msg(AppMessage::DeviceRenamed { generation, name });
+            }
+            Err(err) => {
+                on_msg(AppMessage::DeviceRenameFailed {
+                    generation,
+                    previous_name,
+                    reason: format_write_error(
+                        "rename earphones",
+                        "make sure both earphones are connected and out of the case",
+                        &err,
+                    ),
+                });
+            }
+        },
         _ => {}
     }
 }
@@ -965,6 +1042,38 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
                 message: "Immersive sound doesn't work while LDAC is active.".to_string(),
             });
         }
+    }
+}
+
+async fn apply_find_device<F: Fn(AppMessage)>(
+    target: Option<FindTarget>,
+    ctx: &mut WorkerCtx,
+    on_msg: &F,
+) {
+    let generation = ctx.generation;
+    if let Some(s) = ctx.session.as_mut() {
+        // Stop any currently ringing target before switching to a different target.
+        if let (Some(prev), Some(next)) = (ctx.active_find_target, target)
+            && prev != next
+        {
+            let _ = s.set_find_device(false, prev).await;
+            ctx.active_find_target = None;
+        }
+        let (ringing, t) = match target {
+            Some(t) => (true, t),
+            None => (false, ctx.active_find_target.unwrap_or(FindTarget::Both)),
+        };
+        match s.set_find_device(ringing, t).await {
+            Ok(()) => ctx.active_find_target = target,
+            Err(err) => {
+                on_msg(AppMessage::FindDeviceFailed {
+                    generation,
+                    was_stopping: !ringing,
+                    reason: err.to_string(),
+                });
+            }
+        }
+        read_and_emit(s, generation, config_id::FIND_DEVICE, on_msg).await;
     }
 }
 

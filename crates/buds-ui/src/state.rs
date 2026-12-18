@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FirmwareVersion, GestureEntry,
-    GestureSide, GestureType, NoiseCycleMask, NoiseMode, NotificationVolume, SoundScene,
-    SpatialAudioMode, SpatialConfig, WearStatus,
+    BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FindTarget, FirmwareVersion,
+    GestureEntry, GestureSide, GestureType, NoiseCycleMask, NoiseMode, NotificationVolume,
+    SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode, WearStatus,
 };
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
@@ -36,12 +36,15 @@ pub enum ActiveTab {
     Noise,
     Sound,
     Gestures,
+    Settings,
     About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmDialog {
+    FindEarphones(FindTarget),
     ResetCustomEq,
+    RenameDevice,
 }
 
 /// Persisted outer-window placement in physical screen pixels.
@@ -178,6 +181,17 @@ pub struct AppState {
     pub noise_cycle_left: Option<NoiseCycleMask>,
     pub noise_cycle_right: Option<NoiseCycleMask>,
 
+    // Device settings
+    pub wear_detection: bool,
+    pub wear_detection_supported: bool,
+    pub auto_answer_phone: bool,
+    pub voice_detection: VoiceDetectionMode,
+    pub low_latency: bool,
+    pub dual_connection: bool,
+    pub find_expanded: bool,
+    pub find_ringing: Option<FindTarget>,
+    pub rename_in_flight: bool,
+    pub rename_draft: String,
     pub pending_dialog: Option<ConfirmDialog>,
     /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
     pub toggle_revert_gen: u64,
@@ -235,6 +249,16 @@ impl Default for AppState {
             gestures: Vec::new(),
             noise_cycle_left: None,
             noise_cycle_right: None,
+            wear_detection: true,
+            wear_detection_supported: true,
+            auto_answer_phone: false,
+            voice_detection: VoiceDetectionMode::Off,
+            low_latency: false,
+            dual_connection: false,
+            find_expanded: false,
+            find_ringing: None,
+            rename_in_flight: false,
+            rename_draft: String::new(),
             pending_dialog: None,
             toggle_revert_gen: 0,
             initial_focus_sink_active: true,
@@ -310,6 +334,16 @@ impl AppState {
         self.gestures.clear();
         self.noise_cycle_left = None;
         self.noise_cycle_right = None;
+        self.wear_detection = true;
+        self.wear_detection_supported = true;
+        self.auto_answer_phone = false;
+        self.voice_detection = VoiceDetectionMode::Off;
+        self.low_latency = false;
+        self.dual_connection = false;
+        self.find_expanded = false;
+        self.find_ringing = None;
+        self.rename_in_flight = false;
+        self.rename_draft.clear();
         self.pending_dialog = None;
     }
 
@@ -325,9 +359,19 @@ impl AppState {
         true
     }
 
+    /// Returns `true` when Bluetooth device rename (`SET 0x0008`, write-only) is available.
+    pub fn supports_rename(&self) -> bool {
+        self.is_connected()
+    }
+
     /// Whether head tracking is supported (requires `0x001D`).
     pub fn supports_head_tracking(&self) -> bool {
         self.can_write_config(config_id::SPATIAL_AUDIO)
+    }
+
+    /// Whether in-ear / wear detection is supported (`0x09` run-info).
+    pub fn supports_wear_detection(&self) -> bool {
+        self.wear_detection_supported
     }
 
     pub fn active_noise_level(&self) -> u8 {
@@ -354,6 +398,9 @@ impl AppState {
             config_id::NOTIFICATION_SOUND => Some(&mut self.notification_sound),
             config_id::ADAPTIVE_VOLUME => Some(&mut self.adaptive_volume),
             config_id::ENHANCED_SOUND => Some(&mut self.enhanced_sound),
+            config_id::AUTO_ANSWER_PHONE => Some(&mut self.auto_answer_phone),
+            config_id::LOW_LATENCY => Some(&mut self.low_latency),
+            config_id::DUAL_CONNECTION => Some(&mut self.dual_connection),
             _ => None,
         }
     }
@@ -444,6 +491,7 @@ pub enum AppMessage {
     SetVirtualSurround(bool),
     SetScene(Option<SoundScene>),
     SetNotificationVolume(u8),
+    SetVoiceDetection(VoiceDetectionMode),
     SelectGestureSide(GestureSide),
     SetGesture {
         gesture: GestureType,
@@ -454,6 +502,20 @@ pub enum AppMessage {
         side: GestureSide,
         mode: NoiseMode,
         enabled: bool,
+    },
+    SetWearDetection(bool),
+    SetFindExpanded(bool),
+    RequestFindDevice(FindTarget),
+    StartRenameDevice,
+    RenameDraftChanged(String),
+    DeviceRenamed {
+        generation: u64,
+        name: String,
+    },
+    DeviceRenameFailed {
+        generation: u64,
+        previous_name: String,
+        reason: String,
     },
     DialogClosed(bool),
 
@@ -474,6 +536,7 @@ pub enum AppMessage {
     },
     RunInfoLoaded {
         generation: u64,
+        wear_detection: Option<bool>,
         anc_mode: Option<NoiseMode>,
         edr_address: Option<[u8; 6]>,
         ble_address: Option<[u8; 6]>,
@@ -500,6 +563,11 @@ pub enum AppMessage {
     },
     InitialProbeCompleted {
         generation: u64,
+    },
+    FindDeviceFailed {
+        generation: u64,
+        was_stopping: bool,
+        reason: String,
     },
     ErrorOccurred {
         generation: u64,

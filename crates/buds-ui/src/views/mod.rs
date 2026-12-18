@@ -5,7 +5,9 @@ mod audio;
 mod gestures;
 mod hero;
 mod noise;
+mod settings;
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bridge::{BluetoothBridge, SpatialSceneSync, WorkerCommand};
@@ -14,16 +16,18 @@ use crate::state::{
     SavedWindowPlacement, save_last_device_id, save_ui_prefs,
 };
 use buds_protocol::commands::{
-    DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, config_id,
+    DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, MAX_DEVICE_NAME_BYTES, config_id,
     encode_set_gesture_noise_cycle_value, encode_set_gesture_value,
     parse_bluetooth_info_96k_blocked, parse_commute_mode_with_cause, parse_custom_eq,
-    parse_firmware_versions, parse_gesture_noise_cycle, parse_gestures, parse_noise_level,
-    parse_notification_volume, parse_scene_value, parse_serial_number, parse_spatial_audio_mode,
+    parse_device_name, parse_dual_sync_wear, parse_find_device, parse_firmware_versions,
+    parse_gesture_noise_cycle, parse_gestures, parse_noise_level, parse_notification_volume,
+    parse_scene_value, parse_serial_number, parse_spatial_audio_mode, parse_voice_detection,
     parse_wear_status,
 };
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, GestureActionValue, GestureSide,
-    NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, WearStatus,
+    BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, FindTarget, GestureActionValue,
+    GestureSide, NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig,
+    WearStatus,
 };
 use buds_transport::PairedDevice;
 use windows_reactor::{
@@ -31,7 +35,7 @@ use windows_reactor::{
     ContentDialogButton, ContentDialogExt, ContentDialogResult, CornerRadius, FocusEventInfo,
     FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar, InfoBarSeverity, Key,
     KeyedView, ProgressRing, ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility,
-    StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextWrapping, ThemeBrush,
+    StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox, TextWrapping, ThemeBrush,
     ThemeTransition, Thickness, TitleBar, ToggleSwitch, VerticalAlignment, View, ViewContext,
     WindowConstraints, WindowPlacement, WindowVisuals, keyed,
 };
@@ -50,6 +54,7 @@ pub(crate) mod glyphs {
     pub const EARBUDS: &str = "\u{E7F6}";
     pub const SOUND: &str = "\u{E8D6}";
     pub const GESTURES: &str = "\u{E815}";
+    pub const SETTINGS: &str = "\u{E713}";
     pub const INFO: &str = "\u{E946}";
     pub const CHARGING: &str = "\u{E945}";
     pub const TRANSPARENCY: &str = "\u{E767}";
@@ -66,6 +71,15 @@ pub(crate) mod glyphs {
     pub const ADAPTIVE_SOUND: &str = "\u{E9D9}";
     pub const ADAPTIVE_VOLUME: &str = "\u{E995}";
     pub const ENHANCED_SOUND: &str = "\u{E794}";
+    pub const IN_EAR: &str = "\u{F270}";
+    pub const AUTO_ANSWER: &str = "\u{E717}";
+    pub const VOICE_DETECTION: &str = "\u{E720}";
+    pub const DUAL_CONNECTION: &str = "\u{E702}";
+    pub const LOW_LATENCY: &str = "\u{E7FC}";
+    pub const FIND_DEVICE: &str = "\u{E721}";
+    pub const RENAME: &str = "\u{E8AC}";
+    pub const SPEAKER: &str = "\u{E767}";
+    pub const STOP: &str = "\u{E71A}";
 }
 
 /// Content returned by a detail tab: either a scrollable list of cards or a vertically
@@ -382,6 +396,53 @@ pub(crate) fn settings_icon_row(
         .into()
 }
 
+/// 2-column `SettingsCard` header without a trailing control (avoids a 16px empty column gap).
+pub(crate) fn settings_icon_header(
+    glyph: &str,
+    title: &str,
+    subtitle: &str,
+    enabled: bool,
+) -> View {
+    let icon = FontIcon::new()
+        .glyph(glyph)
+        .font_size(18.0)
+        .opacity(if enabled { 0.85 } else { 0.35 })
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .grid_column(0);
+
+    let mut label_children: Vec<View> = vec![
+        TextBlock::new()
+            .text(title)
+            .font_size(14.0)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .text_wrapping(TextWrapping::WrapWholeWords)
+            .into(),
+    ];
+    if !subtitle.is_empty() {
+        label_children.push(
+            TextBlock::new()
+                .text(subtitle)
+                .font_size(12.0)
+                .opacity(if enabled { 0.62 } else { 0.35 })
+                .text_wrapping(TextWrapping::WrapWholeWords)
+                .into(),
+        );
+    }
+
+    let labels = StackPanel::new()
+        .spacing(2.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .grid_column(1)
+        .children(label_children);
+
+    Grid::new()
+        .columns([GridLength::Pixel(ICON_COL_WIDTH), GridLength::STAR])
+        .column_spacing(16.0)
+        .children((icon, labels))
+        .into()
+}
+
 /// Windows 11 `SettingsCard` toggle row: monochrome Fluent icon | Regular title + Caption | flush-right `ToggleSwitch`.
 pub(crate) fn settings_toggle_row(
     glyph: &str,
@@ -562,6 +623,17 @@ impl BudsDashboard {
     fn handle_user_action(&mut self, msg: AppMessage, ctx: &ComponentContext<Self>) {
         match msg {
             AppMessage::SelectTab(tab) => {
+                // Stop Find your earphones alarm when navigating away from Settings (mirrors FindDeviceFragment.onDestroy).
+                if self.state.active_tab == ActiveTab::Settings && tab != ActiveTab::Settings {
+                    if self.state.find_ringing.is_some() {
+                        self.state.find_ringing = None;
+                        self.send_worker(WorkerCommand::SetFindDevice(None));
+                    }
+                    if matches!(self.state.pending_dialog, Some(ConfirmDialog::RenameDevice)) {
+                        self.state.pending_dialog = None;
+                        self.state.rename_draft.clear();
+                    }
+                }
                 if self.state.active_tab != tab {
                     self.state.active_tab = tab;
                     save_ui_prefs(&self.state.ui_prefs());
@@ -727,6 +799,16 @@ impl BudsDashboard {
                 self.clear_banner();
                 self.send_worker(WorkerCommand::SetNotificationVolume(clamped));
             }
+            AppMessage::SetVoiceDetection(mode) => {
+                if !self.state.can_write_config(config_id::VOICE_DETECTION)
+                    || mode == self.state.voice_detection
+                {
+                    return;
+                }
+                self.state.voice_detection = mode;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetVoiceDetection(mode));
+            }
             AppMessage::SetEqPreset(_)
             | AppMessage::SetCustomEqBand { .. }
             | AppMessage::RequestResetCustomEq
@@ -742,21 +824,107 @@ impl BudsDashboard {
             AppMessage::SetGesture { .. } | AppMessage::SetNoiseCycleMode { .. } => {
                 self.handle_gesture_action(&msg, ctx);
             }
+            AppMessage::SetWearDetection(enabled) => {
+                if !self.state.is_connected()
+                    || !self.state.wear_detection_supported
+                    || enabled == self.state.wear_detection
+                {
+                    return;
+                }
+                self.state.wear_detection = enabled;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetWearDetection(enabled));
+            }
+            AppMessage::SetFindExpanded(expanded) => {
+                self.state.find_expanded = expanded;
+            }
+            AppMessage::RequestFindDevice(target) => {
+                if !self.state.is_connected() {
+                    return;
+                }
+                if self.state.find_ringing == Some(target) {
+                    self.state.find_ringing = None;
+                    self.clear_banner();
+                    self.send_worker(WorkerCommand::SetFindDevice(None));
+                    return;
+                }
+                // Match FindDeviceFragment: only warn when the target earphone is worn (or wear status is unknown).
+                if self
+                    .state
+                    .wear_status
+                    .is_none_or(|w| w.is_target_worn(target))
+                {
+                    self.state.pending_dialog = Some(ConfirmDialog::FindEarphones(target));
+                } else {
+                    self.state.find_expanded = true;
+                    self.state.find_ringing = Some(target);
+                    self.clear_banner();
+                    self.send_worker(WorkerCommand::SetFindDevice(Some(target)));
+                }
+            }
+            AppMessage::StartRenameDevice => {
+                if !self.state.supports_rename() || self.state.rename_in_flight {
+                    return;
+                }
+                self.state.rename_draft.clone_from(&self.state.device_name);
+                self.state.pending_dialog = Some(ConfirmDialog::RenameDevice);
+            }
+            AppMessage::RenameDraftChanged(draft) => {
+                self.state.rename_draft = draft;
+            }
             AppMessage::DialogClosed(confirmed) => {
                 let Some(dialog) = self.state.pending_dialog.take() else {
                     return;
                 };
-                if !confirmed || !self.state.is_connected() {
+                if !confirmed {
+                    if matches!(dialog, ConfirmDialog::RenameDevice) {
+                        self.state.rename_draft.clear();
+                    }
+                    return;
+                }
+                if !self.state.is_connected() {
+                    self.state.rename_draft.clear();
                     return;
                 }
                 match dialog {
+                    ConfirmDialog::FindEarphones(target) => {
+                        self.state.find_expanded = true;
+                        self.state.find_ringing = Some(target);
+                        self.clear_banner();
+                        self.send_worker(WorkerCommand::SetFindDevice(Some(target)));
+                    }
                     ConfirmDialog::ResetCustomEq => {
                         self.handle_audio_action(&AppMessage::ResetCustomEq, ctx);
+                    }
+                    ConfirmDialog::RenameDevice => {
+                        self.submit_rename_device();
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    fn submit_rename_device(&mut self) {
+        if !self.state.supports_rename() || self.state.rename_in_flight {
+            self.state.rename_draft.clear();
+            return;
+        }
+        let trimmed = self.state.rename_draft.trim().to_string();
+        self.state.rename_draft.clear();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_DEVICE_NAME_BYTES
+            || trimmed == self.state.device_name
+        {
+            return;
+        }
+        let previous_name = self.state.device_name.clone();
+        self.state.rename_in_flight = true;
+        self.clear_banner();
+        self.send_worker(WorkerCommand::RenameDevice {
+            name: trimmed,
+            previous_name,
+        });
     }
 
     fn handle_gesture_action(&mut self, msg: &AppMessage, ctx: &ComponentContext<Self>) {
@@ -1134,10 +1302,15 @@ impl BudsDashboard {
             }
             AppMessage::RunInfoLoaded {
                 generation,
+                wear_detection,
                 anc_mode,
                 edr_address,
                 ble_address,
             } if generation == current_gen => {
+                self.state.wear_detection_supported = wear_detection.is_some();
+                if let Some(wear) = wear_detection {
+                    self.state.wear_detection = wear;
+                }
                 if let Some(mode) = anc_mode {
                     self.state.noise_mode = mode;
                 }
@@ -1212,9 +1385,64 @@ impl BudsDashboard {
                 ) {
                     self.show_banner(ctx, BannerSeverity::Info, info_notice);
                 }
+                if id == config_id::WEAR_STATUS
+                    && let (Some(target), Some(wear)) =
+                        (self.state.find_ringing, self.state.wear_status)
+                {
+                    let target_worn = match target {
+                        FindTarget::Left => wear.left_worn,
+                        FindTarget::Right => wear.right_worn,
+                        FindTarget::Both => wear.any_worn(),
+                    };
+                    if target_worn {
+                        self.state.find_ringing = None;
+                        self.send_worker(WorkerCommand::SetFindDevice(None));
+                    }
+                }
             }
             AppMessage::InitialProbeCompleted { generation } if generation == current_gen => {
                 self.state.initial_probe_done = true;
+            }
+            AppMessage::DeviceRenamed { generation, name } => {
+                if generation != current_gen {
+                    return;
+                }
+                self.state.rename_in_flight = false;
+                self.state.device_name.clone_from(&name);
+                if let Some(sel_id) = self.state.selected_device_id.as_deref() {
+                    for dev in &mut self.state.paired_devices {
+                        if dev.id == sel_id {
+                            dev.name.clone_from(&name);
+                        }
+                    }
+                }
+            }
+            AppMessage::DeviceRenameFailed {
+                generation,
+                previous_name,
+                reason,
+            } => {
+                if generation != current_gen {
+                    return;
+                }
+                self.state.rename_in_flight = false;
+                self.state.device_name = previous_name;
+                self.show_banner(ctx, BannerSeverity::Error, reason);
+            }
+            AppMessage::FindDeviceFailed {
+                generation,
+                was_stopping,
+                reason,
+            } if generation == current_gen => {
+                if !was_stopping {
+                    self.state.find_ringing = None;
+                }
+                let verb = if was_stopping { "stop" } else { "start" };
+                self.show_banner(
+                    ctx,
+                    BannerSeverity::Error,
+                    format!("Find your earphones couldn't {verb} ({reason})"),
+                );
             }
             AppMessage::ErrorOccurred {
                 generation,
@@ -1277,6 +1505,9 @@ impl Component for BudsDashboard {
             | AppMessage::BatteryUpdated { .. }
             | AppMessage::ConfigUpdated { .. }
             | AppMessage::InitialProbeCompleted { .. }
+            | AppMessage::FindDeviceFailed { .. }
+            | AppMessage::DeviceRenamed { .. }
+            | AppMessage::DeviceRenameFailed { .. }
             | AppMessage::ErrorOccurred { .. } => self.handle_worker_event(msg, ctx),
             other => self.handle_user_action(other, ctx),
         }
@@ -1321,6 +1552,7 @@ impl Component for BudsDashboard {
             ActiveTab::Noise => ("tab-noise", "Noise control", noise::render(state, ctx)),
             ActiveTab::Sound => ("tab-sound", "Sound", audio::render(state, ctx)),
             ActiveTab::Gestures => ("tab-gestures", "Gestures", gestures::render(state, ctx)),
+            ActiveTab::Settings => ("tab-settings", "Settings", settings::render(state, ctx)),
             ActiveTab::About => ("tab-about", "About earphones", about::render(state)),
         };
 
@@ -1415,12 +1647,59 @@ impl Component for BudsDashboard {
                 AppMessage::DialogClosed(res == ContentDialogResult::Primary)
             }));
         match state.pending_dialog {
+            Some(ConfirmDialog::FindEarphones(_)) => {
+                dialog = dialog
+                    .title("High volume warning")
+                    .primary_button_text("Play")
+                    .is_primary_button_enabled(true)
+                    .default_button(ContentDialogButton::Close)
+                    .content(
+                        TextBlock::new()
+                            .text(
+                                "Take out your earphones before continuing to avoid harming your hearing.",
+                            )
+                            .text_wrapping(TextWrapping::WrapWholeWords),
+                    );
+            }
             Some(ConfirmDialog::ResetCustomEq) => {
                 dialog = dialog
                     .title("Clear parameters now?")
                     .primary_button_text("Continue")
                     .is_primary_button_enabled(true)
                     .default_button(ContentDialogButton::Close);
+            }
+            Some(ConfirmDialog::RenameDevice) => {
+                let trimmed = state.rename_draft.trim();
+                let byte_len = trimmed.len();
+                let too_long = byte_len > MAX_DEVICE_NAME_BYTES;
+                let can_save = !trimmed.is_empty() && !too_long && trimmed != state.device_name;
+                let mut counter = TextBlock::new()
+                    .text(format!("{byte_len}/{MAX_DEVICE_NAME_BYTES} bytes"))
+                    .font_size(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Right);
+                if too_long {
+                    counter = counter.foreground(Brush::Theme(ThemeBrush::SystemCritical));
+                } else {
+                    counter = counter.opacity(0.6);
+                }
+                let input = TextBox::new()
+                    .placeholder_text("Earphone name")
+                    .min_width(320.0)
+                    .text(&state.rename_draft)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .on_text_changed(ctx.callback(|text: Rc<str>| {
+                        AppMessage::RenameDraftChanged(text.to_string())
+                    }));
+                dialog = dialog
+                    .title("Rename earphones")
+                    .primary_button_text("Save")
+                    .is_primary_button_enabled(can_save)
+                    .default_button(if can_save {
+                        ContentDialogButton::Primary
+                    } else {
+                        ContentDialogButton::None
+                    })
+                    .content(StackPanel::new().spacing(6.0).children((input, counter)));
             }
             None => {
                 dialog = dialog
@@ -1466,6 +1745,9 @@ fn apply_config_update(
         | config_id::NOTIFICATION_SOUND
         | config_id::ADAPTIVE_VOLUME
         | config_id::ENHANCED_SOUND
+        | config_id::AUTO_ANSWER_PHONE
+        | config_id::LOW_LATENCY
+        | config_id::DUAL_CONNECTION
             if !val.is_empty() =>
         {
             if let Some(slot) = state.bool_config_mut(id) {
@@ -1486,6 +1768,11 @@ fn apply_config_update(
                 } else {
                     state.notification_volume = Some(parsed);
                 }
+            }
+        }
+        config_id::VOICE_DETECTION => {
+            if let Some(mode) = parse_voice_detection(val) {
+                state.voice_detection = mode;
             }
         }
         config_id::WEAR_STATUS => {
@@ -1542,6 +1829,19 @@ fn apply_config_update(
                 state.scene = scene;
             }
         }
+        config_id::FIND_DEVICE => {
+            if let Some(ringing) = parse_find_device(val) {
+                if ringing.is_some() {
+                    state.find_expanded = true;
+                }
+                state.find_ringing = ringing;
+            }
+        }
+        config_id::DUAL_SYNC_STATUS => {
+            if let Some(wear) = parse_dual_sync_wear(val) {
+                state.wear_detection = wear;
+            }
+        }
         config_id::GESTURE_REMAP => {
             for entry in parse_gestures(val) {
                 if let Some(existing) = state
@@ -1569,6 +1869,13 @@ fn apply_config_update(
             if let Some((left, right)) = parse_firmware_versions(val) {
                 state.firmware_left = Some(left);
                 state.firmware_right = Some(right);
+            }
+        }
+        config_id::DEVICE_NAME => {
+            if !state.rename_in_flight
+                && let Some(name) = parse_device_name(val)
+            {
+                state.device_name = name;
             }
         }
         config_id::SERIAL_NUMBER => {
