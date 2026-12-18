@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use buds_protocol::models::{BatterySnapshot, FirmwareVersion};
+use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
+use buds_protocol::models::{BatterySnapshot, CommuteMode, FirmwareVersion, NoiseMode, WearStatus};
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,7 @@ pub enum BannerSeverity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ActiveTab {
     #[default]
+    Noise,
     About,
 }
 
@@ -131,11 +133,24 @@ pub struct AppState {
     // Telemetry
     pub battery: BatterySnapshot,
     pub battery_from_advert_only: bool,
+    pub wear_status: Option<WearStatus>,
 
     // Read-verified config IDs for the current session
     pub verified_configs: HashSet<u16>,
     pub initial_probe_done: bool,
 
+    // Noise control
+    pub noise_mode: NoiseMode,
+    pub anc_level: u8,
+    pub transparency_level: u8,
+    pub smart_denoise: bool,
+    pub auto_noise: bool,
+    pub adaptive_sense: bool,
+    pub personalized_anc: bool,
+    pub commute_mode: CommuteMode,
+
+    /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
+    pub toggle_revert_gen: u64,
     pub initial_focus_sink_active: bool,
 }
 
@@ -165,8 +180,18 @@ impl Default for AppState {
             serial_number: None,
             battery: BatterySnapshot::default(),
             battery_from_advert_only: false,
+            wear_status: None,
             verified_configs: HashSet::new(),
             initial_probe_done: false,
+            noise_mode: NoiseMode::Off,
+            anc_level: 0,
+            transparency_level: 0,
+            smart_denoise: false,
+            auto_noise: false,
+            adaptive_sense: false,
+            personalized_anc: false,
+            commute_mode: CommuteMode::Off,
+            toggle_revert_gen: 0,
             initial_focus_sink_active: true,
         }
     }
@@ -216,8 +241,54 @@ impl AppState {
         }
         self.edr_address = None;
         self.ble_address = None;
+        self.wear_status = None;
         self.verified_configs.clear();
         self.initial_probe_done = false;
+        self.noise_mode = NoiseMode::Off;
+        self.anc_level = 0;
+        self.transparency_level = 0;
+        self.smart_denoise = false;
+        self.auto_noise = false;
+        self.adaptive_sense = false;
+        self.personalized_anc = false;
+        self.commute_mode = CommuteMode::Off;
+    }
+
+    pub fn can_write_config(&self, config_id: u16) -> bool {
+        let read_id = read_config_id_for(config_id);
+        if !self.is_connected()
+            || !is_writable_config(config_id)
+            || !(self.verified_configs.contains(&config_id)
+                || self.verified_configs.contains(&read_id))
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn active_noise_level(&self) -> u8 {
+        match self.noise_mode {
+            NoiseMode::Transparency => self.transparency_level,
+            NoiseMode::Off | NoiseMode::Anc => self.anc_level,
+        }
+    }
+
+    pub fn set_noise_level_for_mode(&mut self, mode: NoiseMode, level: u8) {
+        match mode {
+            NoiseMode::Transparency => self.transparency_level = level,
+            NoiseMode::Anc => self.anc_level = level,
+            NoiseMode::Off => {}
+        }
+    }
+
+    pub fn bool_config_mut(&mut self, id: u16) -> Option<&mut bool> {
+        match id {
+            config_id::SMART_DENOISE => Some(&mut self.smart_denoise),
+            config_id::AUTO_NOISE => Some(&mut self.auto_noise),
+            config_id::ADAPTIVE_SENSE => Some(&mut self.adaptive_sense),
+            config_id::PERSONALIZED_ANC => Some(&mut self.personalized_anc),
+            _ => None,
+        }
     }
 
     pub fn matches_selected_address(&self, ble_address: u64) -> bool {
@@ -275,6 +346,7 @@ impl AppState {
 /// User actions and background Bluetooth events handled on the `WinUI` 3 UI thread.
 #[derive(Debug, Clone)]
 pub enum AppMessage {
+    NoOp,
     ClearInitialFocusSink,
     SelectTab(ActiveTab),
     DismissBanner,
@@ -283,6 +355,15 @@ pub enum AppMessage {
     SelectDevice(String),
     ConnectClicked,
     WindowPlacementChanged(SavedWindowPlacement),
+
+    // User controls
+    SetNoiseMode(NoiseMode),
+    SetNoiseLevel(u8),
+    SetBoolConfig {
+        config_id: u16,
+        enabled: bool,
+    },
+    SetCommuteMode(CommuteMode),
 
     // Background worker -> UI events
     DevicesLoaded(Vec<PairedDevice>),
@@ -301,8 +382,13 @@ pub enum AppMessage {
     },
     RunInfoLoaded {
         generation: u64,
+        anc_mode: Option<NoiseMode>,
         edr_address: Option<[u8; 6]>,
         ble_address: Option<[u8; 6]>,
+    },
+    NoiseModeUpdated {
+        generation: u64,
+        mode: NoiseMode,
     },
     ConnectUnreachable {
         generation: u64,

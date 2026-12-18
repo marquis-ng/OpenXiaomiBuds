@@ -127,12 +127,20 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
     top_items.push(keyed("sidebar-battery", battery_grid));
 
     // Vertical Windows 11 Navigation Rail
-    let nav_rail = StackPanel::new().spacing(4.0).children((nav_item(
-        glyphs::INFO,
-        "About earphones",
-        state.active_tab == ActiveTab::About,
-        ctx.message(AppMessage::SelectTab(ActiveTab::About)),
-    ),));
+    let nav_rail = StackPanel::new().spacing(4.0).children((
+        nav_item(
+            glyphs::EARBUDS,
+            "Noise control",
+            state.active_tab == ActiveTab::Noise,
+            ctx.message(AppMessage::SelectTab(ActiveTab::Noise)),
+        ),
+        nav_item(
+            glyphs::INFO,
+            "About earphones",
+            state.active_tab == ActiveTab::About,
+            ctx.message(AppMessage::SelectTab(ActiveTab::About)),
+        ),
+    ));
 
     let sidebar_content = Grid::new()
         .rows([GridLength::Auto, GridLength::STAR])

@@ -2,28 +2,35 @@
 
 mod about;
 mod hero;
+mod noise;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bridge::{BluetoothBridge, WorkerCommand};
 use crate::state::{
     ActiveTab, AppMessage, AppState, BannerSeverity, ConnectionStatus, SavedWindowPlacement,
     save_last_device_id, save_ui_prefs,
 };
-use buds_protocol::commands::{config_id, parse_firmware_versions, parse_serial_number};
-use buds_protocol::models::BatterySnapshot;
+use buds_protocol::commands::{
+    config_id, parse_commute_mode_with_cause, parse_firmware_versions, parse_noise_level,
+    parse_serial_number, parse_wear_status,
+};
+use buds_protocol::models::{BatterySnapshot, CommuteMode, NoiseMode, WearStatus};
 use buds_transport::PairedDevice;
 use windows_reactor::{
-    Border, Brush, Component, ComponentContext, ComponentTimer, CornerRadius, FocusEventInfo,
-    FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar, InfoBarSeverity, Key, KeyedView,
-    ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility, StackPanel,
-    SystemBackdrop, TextBlock, ThemeBrush, ThemeTransition, Thickness, TitleBar, VerticalAlignment,
-    View, ViewContext, WindowConstraints, WindowPlacement, WindowVisuals, keyed,
+    Border, Brush, Button, ButtonStyle, Component, ComponentContext, ComponentTimer, CornerRadius,
+    FocusEventInfo, FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar,
+    InfoBarSeverity, Key, KeyedView, ProgressRing, ScrollView, ScrollingContentOrientation,
+    ScrollingScrollBarVisibility, StackPanel, SystemBackdrop, TextAlignment, TextBlock,
+    TextWrapping, ThemeBrush, ThemeTransition, Thickness, TitleBar, ToggleSwitch,
+    VerticalAlignment, View, ViewContext, WindowConstraints, WindowPlacement, WindowVisuals, keyed,
 };
 
+const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
 const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
 
 pub(crate) const SIDEBAR_WIDTH: f64 = 272.0;
+pub(crate) const ICON_COL_WIDTH: f64 = 24.0;
 
 /// Distinct Segoe Fluent Icons glyphs used across the dashboard.
 pub(crate) mod glyphs {
@@ -32,12 +39,18 @@ pub(crate) mod glyphs {
     pub const EARBUDS: &str = "\u{E7F6}";
     pub const INFO: &str = "\u{E946}";
     pub const CHARGING: &str = "\u{E945}";
+    pub const TRANSPARENCY: &str = "\u{E767}";
+    pub const OFF: &str = "\u{E711}";
+    pub const SMART_ANC: &str = "\u{F4A5}";
+    pub const ADAPTIVE_ANC: &str = "\u{E9D9}";
+    pub const PERSONALIZED_ANC: &str = "\u{E77B}";
 }
 
 /// Content returned by a detail tab: either a scrollable list of cards or a vertically
 /// and horizontally centered empty/disconnected state.
 pub(crate) enum TabBody {
     Scrollable(Vec<KeyedView>),
+    Centered(View),
 }
 
 /// Desktop page title (`28px` `SemiBold`, matching `WinUI` 3 `TitleTextBlockStyle`).
@@ -61,6 +74,93 @@ pub(crate) fn accent_pill_indicator(selected: bool, height: f64) -> Border {
         .vertical_alignment(VerticalAlignment::Center)
         .margin(Thickness::new(2.0, 0.0, 0.0, 0.0))
         .opacity(if selected { 1.0 } else { 0.0 })
+}
+
+/// Borderless, vertically and horizontally centered empty/disconnected state for detail tabs.
+pub(crate) fn empty_state(glyph: &str, title: &str, subtitle: &str) -> View {
+    let mut children: Vec<View> = vec![
+        FontIcon::new()
+            .glyph(glyph)
+            .font_size(32.0)
+            .opacity(0.32)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .into(),
+        TextBlock::new()
+            .text(title)
+            .font_size(16.0)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .opacity(0.85)
+            .text_alignment(TextAlignment::Center)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .into(),
+    ];
+    if !subtitle.is_empty() {
+        children.push(
+            TextBlock::new()
+                .text(subtitle)
+                .font_size(13.0)
+                .opacity(0.58)
+                .text_alignment(TextAlignment::Center)
+                .text_wrapping(TextWrapping::WrapWholeWords)
+                .max_width(360.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .into(),
+        );
+    }
+
+    StackPanel::new()
+        .spacing(8.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children(children)
+        .into()
+}
+
+/// Shared page-level centered loading indicator.
+pub(crate) fn loading_state(label: &str) -> View {
+    StackPanel::new()
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((
+            ProgressRing::new()
+                .is_active(true)
+                .width(32.0)
+                .height(32.0)
+                .horizontal_alignment(HorizontalAlignment::Center),
+            TextBlock::new()
+                .text(label)
+                .font_size(14.0)
+                .opacity(0.65)
+                .horizontal_alignment(HorizontalAlignment::Center),
+        ))
+        .into()
+}
+
+/// Shared disconnected / connecting empty state matching Xiaomi Earbuds verbatim strings.
+pub(crate) fn disconnected_empty_state(state: &AppState, glyph: &str) -> View {
+    if state.is_connecting() {
+        loading_state("Connecting…")
+    } else {
+        empty_state(
+            glyph,
+            "Earphones are disconnected",
+            "Open the charging case or click Reconnect in the sidebar.",
+        )
+    }
+}
+
+/// Windows 11 `SettingsCard`-style row container (`4px` `ControlCornerRadius`, `16x12` padding).
+pub(crate) fn settings_card(content: impl Into<View>) -> View {
+    Border::new()
+        .corner_radius(CornerRadius::uniform(4.0))
+        .background(Brush::Theme(ThemeBrush::CardBackground))
+        .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+        .border_thickness(Thickness::uniform(1.0))
+        .padding(Thickness::xy(16.0, 12.0))
+        .min_height(60.0)
+        .content(content)
+        .into()
 }
 
 /// Keyed content row inside a [`settings_card_group`].
@@ -118,6 +218,18 @@ pub(crate) fn settings_card_group(rows: impl IntoIterator<Item = GroupRow>) -> V
         .into()
 }
 
+/// Compact segmented-control track (`4px` radius, `4px` inner padding).
+pub(crate) fn segmented_track(content: impl Into<View>) -> View {
+    Border::new()
+        .corner_radius(CornerRadius::uniform(4.0))
+        .background(Brush::Theme(ThemeBrush::CardBackground))
+        .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+        .border_thickness(Thickness::uniform(1.0))
+        .padding(Thickness::uniform(4.0))
+        .content(content)
+        .into()
+}
+
 /// Sentence-case Windows 11 Settings section header (`BodyStrong`, 14px `SemiBold`).
 pub(crate) fn section_header(title: &str, is_first: bool) -> View {
     TextBlock::new()
@@ -133,12 +245,183 @@ pub(crate) fn section_header(title: &str, is_first: bool) -> View {
         .into()
 }
 
+/// Shared compact segment button (`Accent` when active, `Subtle` when inactive).
+///
+/// Keyed by `(key_prefix, active)` so `windows-reactor` mounts a fresh `Button` with its final
+/// `ButtonStyle` rather than calling `SetStyle` in place (which triggers a `WinUI` 3 `ControlTemplate`
+/// re-apply bug that randomly drops `ControlCornerRadius` and leaves square corners).
+pub(crate) fn compact_segment_keyed(
+    key_prefix: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    col: i32,
+    on_click: impl windows_reactor::IntoUnitCallback,
+) -> KeyedView {
+    let btn = Button::new()
+        .content(
+            TextBlock::new()
+                .text(label)
+                .text_trimming(windows_reactor::TextTrimming::CharacterEllipsis)
+                .max_lines(1),
+        )
+        .style(if active {
+            ButtonStyle::Accent
+        } else {
+            ButtonStyle::Subtle
+        })
+        .is_enabled(enabled)
+        .min_height(32.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .grid_column(col)
+        .on_click(on_click);
+    keyed(format!("{key_prefix}-{active}"), btn)
+}
+
+/// Shared `SettingsCard` with a title, optional caption subtitle, and a body control/grid below.
+pub(crate) fn settings_option_card(
+    title: &str,
+    subtitle: &str,
+    enabled: bool,
+    body: impl Into<View>,
+) -> View {
+    let mut header_items: Vec<View> = vec![
+        TextBlock::new()
+            .text(title)
+            .font_size(14.0)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .into(),
+    ];
+    if !subtitle.is_empty() {
+        header_items.push(
+            TextBlock::new()
+                .text(subtitle)
+                .font_size(12.0)
+                .text_wrapping(TextWrapping::WrapWholeWords)
+                .opacity(if enabled { 0.65 } else { 0.38 })
+                .into(),
+        );
+    }
+
+    settings_card(StackPanel::new().spacing(8.0).children((
+        StackPanel::new().spacing(2.0).children(header_items),
+        body.into(),
+    )))
+}
+
+/// Shared 3-column `SettingsCard` row: monochrome Fluent icon | Regular title + optional Caption | trailing control.
+pub(crate) fn settings_icon_row(
+    glyph: &str,
+    title: &str,
+    subtitle: &str,
+    enabled: bool,
+    trailing: impl Into<View>,
+) -> View {
+    let icon = FontIcon::new()
+        .glyph(glyph)
+        .font_size(18.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .opacity(if enabled { 0.85 } else { 0.35 })
+        .grid_column(0);
+
+    let mut label_children: Vec<View> = vec![
+        TextBlock::new()
+            .text(title)
+            .font_size(14.0)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .into(),
+    ];
+    if !subtitle.is_empty() {
+        label_children.push(
+            TextBlock::new()
+                .text(subtitle)
+                .font_size(12.0)
+                .text_wrapping(TextWrapping::WrapWholeWords)
+                .opacity(if enabled { 0.65 } else { 0.38 })
+                .into(),
+        );
+    }
+
+    let labels = StackPanel::new()
+        .spacing(2.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .grid_column(1)
+        .children(label_children);
+
+    Grid::new()
+        .columns([
+            GridLength::Pixel(ICON_COL_WIDTH),
+            GridLength::STAR,
+            GridLength::Auto,
+        ])
+        .column_spacing(16.0)
+        .children((icon, labels, trailing.into()))
+        .into()
+}
+
+/// Windows 11 `SettingsCard` toggle row: monochrome Fluent icon | Regular title + Caption | flush-right `ToggleSwitch`.
+pub(crate) fn settings_toggle_row(
+    glyph: &str,
+    title: &str,
+    subtitle: &str,
+    is_on: bool,
+    enabled: bool,
+    on_toggled: impl windows_reactor::IntoPayloadCallback<bool>,
+) -> View {
+    // Override WinUI 3's default ToggleSwitchThemeMinWidth (154px) so the switch aligns flush right.
+    let toggle = ToggleSwitch::new()
+        .is_on(is_on)
+        .is_enabled(enabled)
+        .on_content("")
+        .off_content("")
+        .min_width(0.0)
+        .horizontal_alignment(HorizontalAlignment::Right)
+        .vertical_alignment(VerticalAlignment::Center)
+        .grid_column(2)
+        .on_toggled(on_toggled);
+
+    settings_card(settings_icon_row(glyph, title, subtitle, enabled, toggle))
+}
+
+/// Helper to build a `SetBoolConfig` callback for a toggle row.
+pub(crate) fn bool_config_callback(
+    ctx: &mut ViewContext<BudsDashboard>,
+    id: u16,
+) -> impl windows_reactor::IntoPayloadCallback<bool> + use<> {
+    ctx.callback(move |enabled| AppMessage::SetBoolConfig {
+        config_id: id,
+        enabled,
+    })
+}
+
+fn noise_mode_wear_warning(mode: NoiseMode, w: WearStatus) -> Option<&'static str> {
+    match mode {
+        NoiseMode::Anc => {
+            if !w.any_worn() {
+                Some("Put in your earphones")
+            } else if !w.both_worn() {
+                Some("Put in both earphones to be able to use this feature")
+            } else {
+                None
+            }
+        }
+        NoiseMode::Transparency => (!w.any_worn()).then_some("Put in your earphones"),
+        NoiseMode::Off => None,
+    }
+}
+
+fn bool_config_requires_both_worn(id: u16) -> bool {
+    id == config_id::PERSONALIZED_ANC
+}
+
 /// Root `WinUI` 3 dashboard component.
 #[derive(Default)]
 pub struct BudsDashboard {
     state: AppState,
     bridge: Option<BluetoothBridge>,
     banner_timer: Option<ComponentTimer>,
+    last_noise_drag: Option<Instant>,
 }
 
 impl BudsDashboard {
@@ -187,6 +470,7 @@ impl BudsDashboard {
         save_last_device_id(&dev.id);
         self.state.status = ConnectionStatus::Connecting;
         self.clear_banner();
+        self.last_noise_drag = None;
         self.send_worker(WorkerCommand::Connect {
             device: dev,
             generation,
@@ -228,6 +512,7 @@ impl BudsDashboard {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_user_action(&mut self, msg: AppMessage, ctx: &ComponentContext<Self>) {
         match msg {
             AppMessage::SelectTab(tab) => {
@@ -257,6 +542,130 @@ impl BudsDashboard {
             }
             AppMessage::SelectDevice(id) => self.select_and_connect(&id),
             AppMessage::ConnectClicked => self.connect_selected_device(ctx),
+            AppMessage::SetNoiseMode(mode) => {
+                if !self.state.is_connected() || mode == self.state.noise_mode {
+                    return;
+                }
+                if let Some(warning) = self
+                    .state
+                    .wear_status
+                    .and_then(|w| noise_mode_wear_warning(mode, w))
+                {
+                    self.show_banner(ctx, BannerSeverity::Warning, warning);
+                    return;
+                }
+                self.last_noise_drag = None;
+                self.state.noise_mode = mode;
+                if self.state.commute_mode == CommuteMode::Off {
+                    self.clear_banner();
+                } else {
+                    self.state.commute_mode = CommuteMode::Off;
+                    self.show_banner(
+                        ctx,
+                        BannerSeverity::Info,
+                        "Noise cancellation mode changed. Immersive commute is off.",
+                    );
+                }
+                self.send_worker(WorkerCommand::SetNoiseMode(mode));
+            }
+            AppMessage::SetNoiseLevel(level) => {
+                let mode = self.state.noise_mode;
+                if !self.state.is_connected()
+                    || mode == NoiseMode::Off
+                    || (mode == NoiseMode::Anc
+                        && (self.state.smart_denoise || self.state.auto_noise))
+                    || level == self.state.active_noise_level()
+                {
+                    return;
+                }
+                if let Some(warning) = self
+                    .state
+                    .wear_status
+                    .and_then(|w| noise_mode_wear_warning(mode, w))
+                {
+                    self.show_banner(ctx, BannerSeverity::Warning, warning);
+                    return;
+                }
+                self.last_noise_drag = Some(Instant::now());
+                self.state.set_noise_level_for_mode(mode, level);
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetNoiseLevel { mode, level });
+            }
+            AppMessage::SetBoolConfig {
+                config_id: id,
+                enabled,
+            } => {
+                if !self.state.can_write_config(id) {
+                    return;
+                }
+                if enabled
+                    && bool_config_requires_both_worn(id)
+                    && self.state.wear_status.is_some_and(|w| !w.both_worn())
+                {
+                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                    self.show_banner(
+                        ctx,
+                        BannerSeverity::Warning,
+                        "Put in both earphones to be able to use this feature",
+                    );
+                    return;
+                }
+                let Some(slot) = self.state.bool_config_mut(id) else {
+                    return;
+                };
+                if *slot == enabled {
+                    return;
+                }
+                *slot = enabled;
+                if enabled && id == config_id::SMART_DENOISE && self.state.auto_noise {
+                    self.state.auto_noise = false;
+                    if self.state.can_write_config(config_id::AUTO_NOISE) {
+                        self.send_worker(WorkerCommand::WriteConfig {
+                            config_id: config_id::AUTO_NOISE,
+                            value: vec![0],
+                        });
+                    }
+                } else if enabled && id == config_id::AUTO_NOISE && self.state.smart_denoise {
+                    self.state.smart_denoise = false;
+                    if self.state.can_write_config(config_id::SMART_DENOISE) {
+                        self.send_worker(WorkerCommand::WriteConfig {
+                            config_id: config_id::SMART_DENOISE,
+                            value: vec![0],
+                        });
+                    }
+                }
+                self.clear_banner();
+                self.send_worker(WorkerCommand::WriteConfig {
+                    config_id: id,
+                    value: vec![u8::from(enabled)],
+                });
+            }
+            AppMessage::SetCommuteMode(mode) => {
+                if !self.state.is_connected() || mode == self.state.commute_mode {
+                    return;
+                }
+                if mode != CommuteMode::Off
+                    && self.state.wear_status.is_some_and(|w| !w.both_worn())
+                {
+                    self.show_banner(
+                        ctx,
+                        BannerSeverity::Warning,
+                        "Put in both earphones and try again",
+                    );
+                    return;
+                }
+                self.state.commute_mode = mode;
+                if mode == CommuteMode::Off {
+                    self.clear_banner();
+                } else {
+                    self.show_banner(
+                        ctx,
+                        BannerSeverity::Info,
+                        "Playing music will pause Immersive commute. It will resume once music is paused.",
+                    );
+                }
+                self.send_worker(WorkerCommand::SetCommuteMode(mode));
+            }
             _ => {}
         }
     }
@@ -343,6 +752,7 @@ impl BudsDashboard {
                 color_type,
                 battery,
             } if generation == current_gen => {
+                self.last_noise_drag = None;
                 self.state.reset_device_state(true);
                 self.state.status = ConnectionStatus::Connected(transport);
                 if let Some(sel_id) = self.state.selected_device_id.as_deref() {
@@ -366,9 +776,13 @@ impl BudsDashboard {
             }
             AppMessage::RunInfoLoaded {
                 generation,
+                anc_mode,
                 edr_address,
                 ble_address,
             } if generation == current_gen => {
+                if let Some(mode) = anc_mode {
+                    self.state.noise_mode = mode;
+                }
                 if let Some(edr) = edr_address {
                     self.state.edr_address = Some(edr);
                 }
@@ -376,12 +790,20 @@ impl BudsDashboard {
                     self.state.ble_address = Some(ble);
                 }
             }
+            AppMessage::NoiseModeUpdated { generation, mode } if generation == current_gen => {
+                if mode != self.state.noise_mode {
+                    self.state.commute_mode = CommuteMode::Off;
+                }
+                self.state.noise_mode = mode;
+            }
             AppMessage::ConnectUnreachable { generation } if generation == current_gen => {
+                self.last_noise_drag = None;
                 self.state.status = ConnectionStatus::Disconnected;
                 self.clear_banner();
             }
             AppMessage::SessionDisconnected { generation, reason } if generation == current_gen => {
                 tracing::debug!(%reason, "session disconnected");
+                self.last_noise_drag = None;
                 self.state.status = ConnectionStatus::Disconnected;
                 if let Some(sel_id) = self.state.selected_device_id.as_deref() {
                     for dev in &mut self.state.paired_devices {
@@ -408,7 +830,14 @@ impl BudsDashboard {
                 value,
             } if generation == current_gen => {
                 self.state.verified_configs.insert(id);
-                apply_config_update(&mut self.state, id, &value);
+                let dragging_noise = self
+                    .last_noise_drag
+                    .is_some_and(|t| t.elapsed() < SLIDER_DRAG_SUPPRESS_WINDOW);
+                if let Some(info_notice) =
+                    apply_config_update(&mut self.state, id, &value, dragging_noise)
+                {
+                    self.show_banner(ctx, BannerSeverity::Info, info_notice);
+                }
             }
             AppMessage::InitialProbeCompleted { generation } if generation == current_gen => {
                 self.state.initial_probe_done = true;
@@ -417,6 +846,8 @@ impl BudsDashboard {
                 generation,
                 message,
             } if generation == current_gen => {
+                // Allow error-revert slider readbacks to take effect immediately.
+                self.last_noise_drag = None;
                 if matches!(self.state.status, ConnectionStatus::Connecting) {
                     self.state.status = ConnectionStatus::Error(message.clone());
                 }
@@ -447,11 +878,13 @@ impl Component for BudsDashboard {
             state,
             bridge: Some(bridge),
             banner_timer: None,
+            last_noise_drag: None,
         }
     }
 
     fn update(&mut self, msg: Self::Message, ctx: &ComponentContext<Self>) {
         match msg {
+            AppMessage::NoOp => {}
             AppMessage::ClearInitialFocusSink => {
                 self.state.initial_focus_sink_active = false;
             }
@@ -460,6 +893,7 @@ impl Component for BudsDashboard {
             | AppMessage::PassiveAdvertSeen { .. }
             | AppMessage::SessionConnected { .. }
             | AppMessage::RunInfoLoaded { .. }
+            | AppMessage::NoiseModeUpdated { .. }
             | AppMessage::ConnectUnreachable { .. }
             | AppMessage::SessionDisconnected { .. }
             | AppMessage::BatteryUpdated { .. }
@@ -506,6 +940,7 @@ impl Component for BudsDashboard {
 
         let sidebar = hero::render_sidebar(state, ctx);
         let (tab_key, tab_title, tab_body) = match state.active_tab {
+            ActiveTab::Noise => ("tab-noise", "Noise control", noise::render(state, ctx)),
             ActiveTab::About => ("tab-about", "About earphones", about::render(state)),
         };
 
@@ -551,6 +986,12 @@ impl Component for BudsDashboard {
                     .content(content)
                     .into()
             }
+            TabBody::Centered(view) => Border::new()
+                .padding(Thickness::new(28.0, 0.0, 28.0, 48.0))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .content(view)
+                .into(),
         };
 
         let detail_body_host = Grid::new()
@@ -590,8 +1031,52 @@ impl Component for BudsDashboard {
     }
 }
 
-fn apply_config_update(state: &mut AppState, id: u16, val: &[u8]) {
+fn apply_config_update(
+    state: &mut AppState,
+    id: u16,
+    val: &[u8],
+    dragging_noise: bool,
+) -> Option<&'static str> {
+    let mut notice: Option<&'static str> = None;
     match id {
+        config_id::NOISE_LEVEL => {
+            if let Some((mode, level)) = parse_noise_level(val) {
+                let mode_changed = mode != state.noise_mode;
+                if mode_changed {
+                    state.commute_mode = CommuteMode::Off;
+                }
+                state.noise_mode = mode;
+                if let Some(lvl) = level
+                    && (!dragging_noise || mode_changed)
+                {
+                    state.set_noise_level_for_mode(mode, lvl);
+                }
+            }
+        }
+        config_id::SMART_DENOISE
+        | config_id::AUTO_NOISE
+        | config_id::ADAPTIVE_SENSE
+        | config_id::PERSONALIZED_ANC
+            if !val.is_empty() =>
+        {
+            if let Some(slot) = state.bool_config_mut(id) {
+                *slot = val[0] != 0;
+            }
+        }
+        config_id::WEAR_STATUS => {
+            if let Some(wear) = parse_wear_status(val) {
+                state.wear_status = Some(wear);
+            }
+        }
+        config_id::COMMUTING_IMMERSE if !val.is_empty() => {
+            if let Some((mode, cause)) = parse_commute_mode_with_cause(val) {
+                let prev = state.commute_mode;
+                state.commute_mode = mode;
+                if mode == CommuteMode::Off && prev != CommuteMode::Off && cause == Some(0) {
+                    notice = Some("Noise cancellation mode changed. Immersive commute is off.");
+                }
+            }
+        }
         config_id::FIRMWARE_VERSIONS => {
             if let Some((left, right)) = parse_firmware_versions(val) {
                 state.firmware_left = Some(left);
@@ -605,4 +1090,5 @@ fn apply_config_update(state: &mut AppState, id: u16, val: &[u8]) {
         }
         _ => {}
     }
+    notice
 }

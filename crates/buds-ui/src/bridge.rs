@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buds_protocol::commands::config_id;
+use buds_protocol::models::{CommuteMode, NoiseMode};
 use buds_transport::ble_adv::PassiveAdvertWatcher;
 use buds_transport::ble_gatt::list_paired_devices;
 use buds_transport::session::BudsSession;
@@ -13,6 +14,8 @@ use buds_transport::{PairedDevice, SessionEvent, TransportError};
 use tokio::sync::mpsc;
 
 use crate::state::AppMessage;
+
+const NOISE_SLIDER_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Commands sent from the `WinUI` 3 UI thread to the background Bluetooth runtime.
 #[derive(Debug, Clone)]
@@ -22,6 +25,16 @@ pub enum WorkerCommand {
         device: PairedDevice,
         generation: u64,
     },
+    SetNoiseMode(NoiseMode),
+    SetNoiseLevel {
+        mode: NoiseMode,
+        level: u8,
+    },
+    WriteConfig {
+        config_id: u16,
+        value: Vec<u8>,
+    },
+    SetCommuteMode(CommuteMode),
     Shutdown,
 }
 
@@ -116,6 +129,40 @@ impl Drop for BluetoothBridge {
     }
 }
 
+struct DebounceSlot<T> {
+    pending: Option<(T, tokio::time::Instant)>,
+    delay: Duration,
+}
+
+impl<T> DebounceSlot<T> {
+    fn new(delay: Duration) -> Self {
+        Self {
+            pending: None,
+            delay,
+        }
+    }
+
+    fn schedule(&mut self, value: T) {
+        self.pending = Some((value, tokio::time::Instant::now() + self.delay));
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.pending.take().map(|(v, _)| v)
+    }
+
+    async fn wait(&self) {
+        if let Some((_, at)) = &self.pending {
+            tokio::time::sleep_until(*at).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 struct WorkerCtx {
     session: Option<BudsSession>,
     generation: u64,
@@ -139,11 +186,26 @@ async fn run_worker_loop<F>(
         evt_tx,
         evt_rx,
     };
+    let mut pending_noise: DebounceSlot<(NoiseMode, u8)> = DebounceSlot::new(NOISE_SLIDER_DEBOUNCE);
 
     loop {
         tokio::select! {
             Some(evt) = ctx.evt_rx.recv() => {
+                let sync_noise = matches!(evt, SessionEvent::NoiseModeUpdated(_));
+                let sync_commute = sync_noise
+                    || matches!(evt, SessionEvent::ConfigNotified { config_id: config_id::NOISE_LEVEL, .. });
+                if sync_commute {
+                    pending_noise.clear();
+                }
                 dispatch_session_event(ctx.generation, evt, &*on_msg);
+                if let Some(s) = ctx.session.as_mut() {
+                    if sync_noise {
+                        read_and_emit(s, ctx.generation, config_id::NOISE_LEVEL, &*on_msg).await;
+                    }
+                    if sync_commute && s.is_config_verified(config_id::COMMUTING_IMMERSE) {
+                        read_and_emit(s, ctx.generation, config_id::COMMUTING_IMMERSE, &*on_msg).await;
+                    }
+                }
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
@@ -153,9 +215,30 @@ async fn run_worker_loop<F>(
                         }
                         break;
                     }
+                    WorkerCommand::SetNoiseLevel { mode, level } => {
+                        pending_noise.schedule((mode, level));
+                    }
                     other => {
+                        match &other {
+                            WorkerCommand::Connect { .. }
+                            | WorkerCommand::SetNoiseMode(_)
+                            | WorkerCommand::SetCommuteMode(_) => {
+                                pending_noise.clear();
+                            }
+                            _ => {}
+                        }
                         handle_command(other, &mut ctx, &*on_msg).await;
                     }
+                }
+            }
+            () = pending_noise.wait() => {
+                if let Some((mode, level)) = pending_noise.take() {
+                    handle_command(
+                        WorkerCommand::SetNoiseLevel { mode, level },
+                        &mut ctx,
+                        &*on_msg,
+                    )
+                    .await;
                 }
             }
             res = async {
@@ -168,6 +251,7 @@ async fn run_worker_loop<F>(
                 if let Err(err) = res {
                     tracing::warn!(%err, "control link closed while idle");
                     ctx.session = None;
+                    pending_noise.clear();
                     on_msg(AppMessage::SessionDisconnected {
                         generation: ctx.generation,
                         reason: err.to_string(),
@@ -202,7 +286,9 @@ fn dispatch_session_event<F: Fn(AppMessage)>(generation: u64, evt: SessionEvent,
                 battery,
             });
         }
-        SessionEvent::NoiseModeUpdated(_) => {}
+        SessionEvent::NoiseModeUpdated(mode) => {
+            on_msg(AppMessage::NoiseModeUpdated { generation, mode });
+        }
         SessionEvent::ConfigNotified { config_id, value } => {
             on_msg(AppMessage::ConfigUpdated {
                 generation,
@@ -257,6 +343,7 @@ async fn read_run_info_and_emit<F: Fn(AppMessage)>(
         Ok(run_info) => {
             on_msg(AppMessage::RunInfoLoaded {
                 generation,
+                anc_mode: run_info.anc_status.and_then(NoiseMode::from_u8),
                 edr_address: run_info.edr_address,
                 ble_address: run_info.ble_address,
             });
@@ -293,7 +380,17 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                 let _ = s.sync_device_time(unix_secs).await;
             }
 
-            let probe_ids = [config_id::FIRMWARE_VERSIONS, config_id::SERIAL_NUMBER];
+            let probe_ids = [
+                config_id::NOISE_LEVEL,
+                config_id::WEAR_STATUS,
+                config_id::SMART_DENOISE,
+                config_id::AUTO_NOISE,
+                config_id::ADAPTIVE_SENSE,
+                config_id::PERSONALIZED_ANC,
+                config_id::COMMUTING_IMMERSE,
+                config_id::FIRMWARE_VERSIONS,
+                config_id::SERIAL_NUMBER,
+            ];
             for id in probe_ids {
                 if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
                     s.close_quiet().await;
@@ -330,7 +427,15 @@ fn is_unreachable_connect_error(err: &TransportError) -> bool {
     )
 }
 
+fn format_write_error(action: &str, wear_hint: &str, err: &TransportError) -> String {
+    match err {
+        TransportError::RcspStatus { .. } => format!("Couldn't {action} — {wear_hint} ({err})"),
+        _ => format!("Couldn't {action} ({err})"),
+    }
+}
+
 async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerCtx, on_msg: &F) {
+    let r#gen = ctx.generation;
     match cmd {
         WorkerCommand::RefreshDevices => {
             match tokio::task::spawn_blocking(|| list_paired_devices(&[])).await {
@@ -345,6 +450,70 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 return;
             }
             connect_and_probe(&device, generation, ctx, on_msg).await;
+        }
+        WorkerCommand::SetNoiseMode(mode) => {
+            if let Some(s) = ctx.session.as_mut() {
+                if let Err(err) = s.set_noise_mode(mode).await {
+                    let hint = if mode == NoiseMode::Anc {
+                        "put in both earphones and try again"
+                    } else {
+                        "put in your earphones and try again"
+                    };
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format_write_error("switch noise mode", hint, &err),
+                    });
+                }
+                read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+                if s.is_config_verified(config_id::COMMUTING_IMMERSE) {
+                    read_and_emit(s, r#gen, config_id::COMMUTING_IMMERSE, on_msg).await;
+                }
+            }
+        }
+        WorkerCommand::SetNoiseLevel { mode, level } => {
+            if let Some(s) = ctx.session.as_mut() {
+                if let Err(err) = s.set_noise_level(mode, level).await {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format_write_error(
+                            "apply noise level",
+                            "put in both earphones and try again",
+                            &err,
+                        ),
+                    });
+                }
+                read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+            }
+        }
+        WorkerCommand::WriteConfig { config_id, value } => {
+            if let Some(s) = ctx.session.as_mut() {
+                if let Err(err) = s.write_verified_config(config_id, value).await {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format!("Couldn't apply setting ({err})"),
+                    });
+                }
+                read_and_emit(s, r#gen, config_id, on_msg).await;
+            }
+        }
+        WorkerCommand::SetCommuteMode(mode) => {
+            if let Some(s) = ctx.session.as_mut() {
+                if let Err(err) = s
+                    .write_verified_config(config_id::COMMUTING_IMMERSE, vec![mode as u8])
+                    .await
+                {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format_write_error(
+                            "switch commute mode",
+                            "put in both earphones and try again",
+                            &err,
+                        ),
+                    });
+                }
+                read_and_emit(s, r#gen, config_id::COMMUTING_IMMERSE, on_msg).await;
+                read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+            }
         }
         WorkerCommand::Shutdown => {}
     }
