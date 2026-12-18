@@ -15,6 +15,7 @@ use buds_protocol::models::{
 };
 use buds_transport::ble_adv::PassiveAdvertWatcher;
 use buds_transport::ble_gatt::list_paired_devices;
+use buds_transport::conn_watch::ConnectionWatcher;
 use buds_transport::session::BudsSession;
 use buds_transport::{PairedDevice, SessionEvent, TransportError};
 use tokio::sync::mpsc;
@@ -128,6 +129,26 @@ impl BluetoothBridge {
                         }
                         Err(err) => {
                             tracing::debug!(%err, "passive BLE advert watcher unavailable");
+                            None
+                        }
+                    };
+
+                    let _conn_watcher = match ConnectionWatcher::start() {
+                        Ok((watcher, mut conn_rx)) => {
+                            let on_conn_bg = std::sync::Arc::clone(&on_msg);
+                            tokio::spawn(async move {
+                                while let Some(evt) = conn_rx.recv().await {
+                                    on_conn_bg(AppMessage::OsDeviceConnectionChanged {
+                                        device_id: evt.device_id,
+                                        mac_address: evt.mac_address,
+                                        connected: evt.connected,
+                                    });
+                                }
+                            });
+                            Some(watcher)
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "OS Bluetooth connection watcher unavailable");
                             None
                         }
                     };

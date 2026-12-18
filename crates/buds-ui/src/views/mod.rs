@@ -42,6 +42,8 @@ use windows_reactor::{
 
 const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
 const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
+const AUTO_CONNECT_MIN_BACKOFF_SECS: u64 = 15;
+const AUTO_CONNECT_MAX_BACKOFF_SECS: u64 = 45;
 
 pub(crate) const SIDEBAR_WIDTH: f64 = 272.0;
 pub(crate) const ICON_COL_WIDTH: f64 = 24.0;
@@ -527,6 +529,9 @@ pub struct BudsDashboard {
     last_noise_drag: Option<Instant>,
     last_eq_drag: Option<Instant>,
     last_notif_vol_drag: Option<Instant>,
+    last_auto_connect_at: Option<Instant>,
+    auto_connect_backoff_secs: u64,
+    pending_os_connect_mac: Option<u64>,
 }
 
 impl BudsDashboard {
@@ -653,6 +658,7 @@ impl BudsDashboard {
             }
             AppMessage::RefreshDevices => {
                 self.clear_banner();
+                self.auto_connect_backoff_secs = 0;
                 if self.state.show_retry_controls() {
                     self.state.auto_connect_attempted = false;
                 }
@@ -1228,6 +1234,23 @@ impl BudsDashboard {
             }
         }
 
+        if let Some(mac) = self.pending_os_connect_mac.take()
+            && !self.state.is_connected()
+            && !self.state.is_connecting()
+            && let Some(target) = self
+                .state
+                .paired_devices
+                .iter()
+                .find(|d| d.edr_address == Some(mac) || d.ble_address == Some(mac))
+                .cloned()
+        {
+            self.state.auto_connect_attempted = true;
+            self.auto_connect_backoff_secs = 0;
+            self.last_auto_connect_at = Some(Instant::now());
+            self.connect_device(target);
+            return;
+        }
+
         if !self.state.auto_connect_attempted
             && self.state.show_retry_controls()
             && let Some(target) = self
@@ -1238,6 +1261,7 @@ impl BudsDashboard {
                 .cloned()
         {
             self.state.auto_connect_attempted = true;
+            self.last_auto_connect_at = Some(Instant::now());
             self.connect_device(target);
         }
     }
@@ -1254,18 +1278,63 @@ impl BudsDashboard {
                     format!("Couldn't refresh Bluetooth devices ({err})"),
                 );
             }
+            AppMessage::OsDeviceConnectionChanged {
+                device_id,
+                mac_address,
+                connected,
+            } => {
+                let mut matched = None;
+                for dev in &mut self.state.paired_devices {
+                    let is_match = dev.id == device_id
+                        || mac_address.is_some_and(|m| {
+                            dev.edr_address == Some(m) || dev.ble_address == Some(m)
+                        });
+                    if is_match {
+                        dev.is_connected = connected;
+                        if matched.is_none() {
+                            matched = Some(dev.clone());
+                        }
+                    }
+                }
+                if !connected || self.state.is_connected() || self.state.is_connecting() {
+                    return;
+                }
+                if let Some(dev) = matched {
+                    self.auto_connect_backoff_secs = 0;
+                    self.last_auto_connect_at = Some(Instant::now());
+                    self.connect_device(dev);
+                } else if mac_address.is_some() {
+                    self.pending_os_connect_mac = mac_address;
+                    self.send_worker(WorkerCommand::RefreshDevices);
+                }
+            }
             AppMessage::PassiveAdvertSeen {
                 ble_address,
                 battery,
             } => {
-                if !self.state.is_connected()
-                    && self.state.matches_selected_address(ble_address)
-                    && (battery.left.percent.is_some()
+                if !self.state.is_connected() && self.state.matches_selected_address(ble_address) {
+                    if battery.left.percent.is_some()
                         || battery.right.percent.is_some()
-                        || battery.case.percent.is_some())
-                {
-                    self.state.battery = battery;
-                    self.state.battery_from_advert_only = true;
+                        || battery.case.percent.is_some()
+                    {
+                        self.state.battery = battery;
+                        self.state.battery_from_advert_only = true;
+                    }
+                    let cooldown_elapsed = self.last_auto_connect_at.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_secs(self.auto_connect_backoff_secs)
+                    });
+                    if !self.state.is_connecting()
+                        && cooldown_elapsed
+                        && let Some(dev) = self
+                            .state
+                            .selected_device_id
+                            .as_deref()
+                            .and_then(|id| self.state.paired_devices.iter().find(|d| d.id == id))
+                            .cloned()
+                    {
+                        self.last_auto_connect_at = Some(Instant::now());
+                        self.connect_device(dev);
+                    }
                 }
             }
             AppMessage::SessionConnected {
@@ -1276,6 +1345,7 @@ impl BudsDashboard {
                 color_type,
                 battery,
             } if generation == current_gen => {
+                self.auto_connect_backoff_secs = 0;
                 self.last_noise_drag = None;
                 self.last_eq_drag = None;
                 self.last_notif_vol_drag = None;
@@ -1328,6 +1398,10 @@ impl BudsDashboard {
                 self.state.noise_mode = mode;
             }
             AppMessage::ConnectUnreachable { generation } if generation == current_gen => {
+                self.auto_connect_backoff_secs = (self.auto_connect_backoff_secs
+                    + AUTO_CONNECT_MIN_BACKOFF_SECS)
+                    .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
+                self.last_auto_connect_at = Some(Instant::now());
                 self.last_noise_drag = None;
                 self.last_eq_drag = None;
                 self.last_notif_vol_drag = None;
@@ -1341,6 +1415,10 @@ impl BudsDashboard {
                 self.last_eq_drag = None;
                 self.last_notif_vol_drag = None;
                 self.state.status = ConnectionStatus::Disconnected;
+                self.last_auto_connect_at = Some(Instant::now());
+                self.auto_connect_backoff_secs = self
+                    .auto_connect_backoff_secs
+                    .max(AUTO_CONNECT_MIN_BACKOFF_SECS);
                 if let Some(sel_id) = self.state.selected_device_id.as_deref() {
                     for dev in &mut self.state.paired_devices {
                         if dev.id == sel_id {
@@ -1453,6 +1531,10 @@ impl BudsDashboard {
                 self.last_eq_drag = None;
                 self.last_notif_vol_drag = None;
                 if matches!(self.state.status, ConnectionStatus::Connecting) {
+                    self.auto_connect_backoff_secs = (self.auto_connect_backoff_secs
+                        + AUTO_CONNECT_MIN_BACKOFF_SECS)
+                        .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
+                    self.last_auto_connect_at = Some(Instant::now());
                     self.state.status = ConnectionStatus::Error(message.clone());
                 }
                 self.show_banner(ctx, BannerSeverity::Error, message);
@@ -1485,6 +1567,9 @@ impl Component for BudsDashboard {
             last_noise_drag: None,
             last_eq_drag: None,
             last_notif_vol_drag: None,
+            last_auto_connect_at: None,
+            auto_connect_backoff_secs: 0,
+            pending_os_connect_mac: None,
         }
     }
 
@@ -1496,6 +1581,7 @@ impl Component for BudsDashboard {
             }
             AppMessage::DevicesLoaded(_)
             | AppMessage::RefreshDevicesFailed(_)
+            | AppMessage::OsDeviceConnectionChanged { .. }
             | AppMessage::PassiveAdvertSeen { .. }
             | AppMessage::SessionConnected { .. }
             | AppMessage::RunInfoLoaded { .. }

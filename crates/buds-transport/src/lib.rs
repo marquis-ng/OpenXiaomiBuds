@@ -7,6 +7,7 @@
 
 pub mod ble_adv;
 pub mod ble_gatt;
+pub mod conn_watch;
 pub mod session;
 pub mod spp_rfcomm;
 #[cfg(windows)]

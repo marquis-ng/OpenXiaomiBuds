@@ -522,6 +522,11 @@ pub enum AppMessage {
     // Background worker -> UI events
     DevicesLoaded(Vec<PairedDevice>),
     RefreshDevicesFailed(String),
+    OsDeviceConnectionChanged {
+        device_id: String,
+        mac_address: Option<u64>,
+        connected: bool,
+    },
     PassiveAdvertSeen {
         ble_address: u64,
         battery: BatterySnapshot,
