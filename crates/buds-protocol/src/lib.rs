@@ -5,10 +5,14 @@
 //! - [`auth`]: BLE raw (unframed) and SPP (`0x50`/`0x51`) mutual authentication state machines.
 //! - [`frame`]: RCSP (`FE DC BA | flags | opcode | len | payload | EF`) framing and stream reassembly.
 //! - [`tlv`]: Distinct Device-Config (2-byte type), Target-Info (1-byte type), and Run-Info TLV codecs.
+//! - [`advert`]: Passive BLE `0xFD2D` Fast Connect service-data parser.
+//! - [`models`]: Domain models for battery, noise control, EQ, spatial audio, gestures, and device info.
 
+pub mod advert;
 pub mod auth;
 pub mod cipher;
 pub mod frame;
+pub mod models;
 pub mod tlv;
 
 use thiserror::Error;
@@ -38,6 +42,9 @@ pub const UUID_SPP_FALLBACK_ORDER: [u128; 3] = [
     0x0000_1101_0000_1000_8000_0080_5F9B_34FB,
 ];
 
+/// 16-bit BLE Service Data UUID (`0xFD2D`, wire little-endian `[0x2D, 0xFD]`).
+pub const UUID_BLE_ADVERT_FD2D: u16 = 0xFD2D;
+
 /// Requested BLE ATT MTU (`0x0200` = 512 bytes).
 pub const REQUESTED_ATT_MTU: u16 = 512;
 
@@ -66,4 +73,7 @@ pub enum ProtocolError {
 
     #[error("authentication failed: {0}")]
     AuthFailed(&'static str),
+
+    #[error("invalid 0xFD2D advertisement payload")]
+    InvalidAdvertisement,
 }

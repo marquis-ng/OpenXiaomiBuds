@@ -10,4 +10,5 @@ description = "OS-agnostic RCSP protocol, authentication cipher, TLV codecs, and
 workspace = true
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true
