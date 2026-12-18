@@ -43,6 +43,8 @@ windows = "0.101.0"
 windows-collections = "0.101.0"
 windows-core = "0.101.0"
 windows-reactor = "0.101.0"
+embed-resource = "3.0"
+resvg = { version = "0.51", default-features = false }
 windows-reactor-setup = "0.101.0"
 
 [profile.release]

@@ -29,4 +29,6 @@ windows-core.workspace = true
 windows-reactor.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
+embed-resource.workspace = true
+resvg.workspace = true
 windows-reactor-setup.workspace = true

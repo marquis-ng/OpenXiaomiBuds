@@ -8,12 +8,13 @@ mod noise;
 mod settings;
 
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::bridge::{BluetoothBridge, SpatialSceneSync, WorkerCommand};
 use crate::state::{
     ActiveTab, AppMessage, AppState, BannerSeverity, ConfirmDialog, ConnectionStatus,
-    SavedWindowPlacement, save_last_device_id, save_ui_prefs,
+    SavedWindowPlacement, app_data_dir, save_last_device_id, save_ui_prefs,
 };
 use buds_protocol::commands::{
     DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, MAX_DEVICE_NAME_BYTES, config_id,
@@ -32,18 +33,21 @@ use buds_protocol::models::{
 use buds_transport::PairedDevice;
 use windows_reactor::{
     Border, Brush, Button, ButtonStyle, Component, ComponentContext, ComponentTimer, ContentDialog,
-    ContentDialogButton, ContentDialogExt, ContentDialogResult, CornerRadius, FocusEventInfo,
-    FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar, InfoBarSeverity, Key,
-    KeyedView, ProgressRing, ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility,
-    StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox, TextWrapping, ThemeBrush,
-    ThemeTransition, Thickness, TitleBar, ToggleSwitch, VerticalAlignment, View, ViewContext,
-    WindowConstraints, WindowPlacement, WindowVisuals, keyed,
+    ContentDialogButton, ContentDialogExt, ContentDialogResult, CornerRadius, EncodedImage,
+    FocusEventInfo, FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, Icon, ImageSource,
+    InfoBar, InfoBarSeverity, Key, KeyedView, ProgressRing, ScrollView,
+    ScrollingContentOrientation, ScrollingScrollBarVisibility, StackPanel, SystemBackdrop,
+    TextAlignment, TextBlock, TextBox, TextWrapping, ThemeBrush, ThemeTransition, Thickness,
+    TitleBar, ToggleSwitch, VerticalAlignment, View, ViewContext, WindowConstraints,
+    WindowPlacement, WindowVisuals, keyed,
 };
 
 const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
 const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
 const AUTO_CONNECT_MIN_BACKOFF_SECS: u64 = 15;
 const AUTO_CONNECT_MAX_BACKOFF_SECS: u64 = 45;
+const APP_ICON_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.ico"));
+const TITLEBAR_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/titlebar_icon.png"));
 
 pub(crate) const SIDEBAR_WIDTH: f64 = 272.0;
 pub(crate) const ICON_COL_WIDTH: f64 = 24.0;
@@ -89,6 +93,25 @@ pub(crate) mod glyphs {
 pub(crate) enum TabBody {
     Scrollable(Vec<KeyedView>),
     Centered(View),
+}
+
+/// Writes the embedded `app.ico` to `%LOCALAPPDATA%\OpenXiaomiBuds\app.ico` once per process
+/// so `WindowVisuals::icon` can display it in the top-left titlebar corner as well as the taskbar.
+fn window_icon_path() -> Option<&'static str> {
+    static ICON_PATH: OnceLock<Option<String>> = OnceLock::new();
+    ICON_PATH
+        .get_or_init(|| {
+            let dir = app_data_dir().unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("app.ico");
+            let needs_write =
+                std::fs::read(&path).map_or(true, |existing| existing != APP_ICON_ICO);
+            if needs_write && std::fs::write(&path, APP_ICON_ICO).is_err() {
+                return None;
+            }
+            path.to_str().map(ToOwned::to_owned)
+        })
+        .as_deref()
 }
 
 /// Desktop page title (`28px` `SemiBold`, matching `WinUI` 3 `TitleTextBlockStyle`).
@@ -1622,6 +1645,9 @@ impl Component for BudsDashboard {
                 maximized: saved.maximized,
             });
         }
+        if let Some(icon) = window_icon_path() {
+            visuals = visuals.icon(icon);
+        }
         ctx.window_visuals(visuals);
         ctx.on_window_placement(ctx.callback(|p: WindowPlacement| {
             AppMessage::WindowPlacementChanged(SavedWindowPlacement {
@@ -1711,7 +1737,12 @@ impl Component for BudsDashboard {
 
         ctx.window_title("OpenXiaomiBuds");
 
-        let title_bar = TitleBar::new().title("OpenXiaomiBuds");
+        let title_bar =
+            TitleBar::new()
+                .title("OpenXiaomiBuds")
+                .icon(Icon::image(ImageSource::encoded(
+                    EncodedImage::from_static(TITLEBAR_ICON_PNG),
+                )));
         let focus_sink = Border::new()
             .width(0.0)
             .height(0.0)
