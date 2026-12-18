@@ -1,9 +1,13 @@
 //! OS-agnostic protocol crate for mainstream Xiaomi and Redmi TWS earbuds.
 //!
 //! Modules:
+//! - [`cipher`]: 8-round authentication transform `T(R)`.
+//! - [`auth`]: BLE raw (unframed) and SPP (`0x50`/`0x51`) mutual authentication state machines.
 //! - [`frame`]: RCSP (`FE DC BA | flags | opcode | len | payload | EF`) framing and stream reassembly.
 //! - [`tlv`]: Distinct Device-Config (2-byte type), Target-Info (1-byte type), and Run-Info TLV codecs.
 
+pub mod auth;
+pub mod cipher;
 pub mod frame;
 pub mod tlv;
 
@@ -59,4 +63,7 @@ pub enum ProtocolError {
 
     #[error("invalid TLV length {0} (too small for type header)")]
     InvalidTlvLength(u8),
+
+    #[error("authentication failed: {0}")]
+    AuthFailed(&'static str),
 }
