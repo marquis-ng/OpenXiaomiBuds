@@ -2,10 +2,12 @@
 //!
 //! Transport preference:
 //! - Primary: BLE GATT (`0000AF00`, `AF05`/`AF06` fallback `AF07`/`AF08`) with raw auth.
+//! - Fallback: Classic RFCOMM/SPP (`0xFD2D` → Xiaomi SPP → standard SPP) with `0x50`/`0x51` auth.
 //! - Passive discovery: BLE `0xFD2D` advertisement watcher (`Passive` mode, AD section `0x16`).
 
 pub mod ble_adv;
 pub mod ble_gatt;
+pub mod spp_rfcomm;
 #[cfg(windows)]
 pub(crate) mod winrt_async;
 

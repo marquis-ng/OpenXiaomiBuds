@@ -21,9 +21,12 @@ windows = { workspace = true, features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Bluetooth_Rfcomm",
     "Devices_Enumeration",
     "Foundation",
     "Foundation_Collections",
+    "Networking",
+    "Networking_Sockets",
     "Storage_Streams",
 ] }
 windows-collections.workspace = true
