@@ -1,0 +1,13 @@
+[package]
+name = "buds-protocol"
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OS-agnostic RCSP protocol, authentication cipher, TLV codecs, and safety guardrails"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
