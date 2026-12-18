@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/buds-protocol",
     "crates/buds-transport",
+    "crates/buds-ui",
 ]
 
 [workspace.package]
@@ -27,17 +28,22 @@ cast_lossless = "allow"
 
 [workspace.dependencies]
 buds-protocol = { path = "crates/buds-protocol" }
+buds-transport = { path = "crates/buds-transport" }
 
 getrandom = "0.3"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Windows WinRT / Win32 / WinUI 3 (aligned on windows-rs 0.101.0)
 windows = "0.101.0"
 windows-collections = "0.101.0"
 windows-core = "0.101.0"
+windows-reactor = "0.101.0"
+windows-reactor-setup = "0.101.0"
 
 [profile.release]
 lto = true

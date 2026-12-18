@@ -1,0 +1,397 @@
+//! Unidirectional state model and typed messages for the `WinUI` 3 desktop companion.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use buds_protocol::models::{BatterySnapshot, FirmwareVersion};
+use buds_transport::{PairedDevice, TransportKind, format_mac};
+use serde::{Deserialize, Serialize};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Disconnected,
+    Connecting,
+    Connected(TransportKind),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ActiveTab {
+    #[default]
+    About,
+}
+
+/// Persisted outer-window placement in physical screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+impl SavedWindowPlacement {
+    pub fn is_valid(&self) -> bool {
+        let Some(right) = self.x.checked_add(self.width) else {
+            return false;
+        };
+        let Some(bottom) = self.y.checked_add(self.height) else {
+            return false;
+        };
+        if self.width < 760 || self.height < 520 || self.x <= -32_000 || self.y <= -32_000 {
+            return false;
+        }
+        rect_intersects_any_monitor(self.x, self.y, right, bottom)
+    }
+}
+
+/// Rejects saved placements from unplugged external monitors so the window never restores
+/// off-screen.
+#[cfg(windows)]
+fn rect_intersects_any_monitor(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    };
+    // Validate the titlebar-grab region rather than the entire window rect so the titlebar
+    // and caption buttons can never be restored off-screen.
+    let titlebar = RECT {
+        left,
+        top,
+        right,
+        bottom: top.saturating_add(40).min(bottom),
+    };
+    // SAFETY: `titlebar` is a valid stack `RECT` passed by pointer to `MonitorFromRect`.
+    let hmon = unsafe { MonitorFromRect(&raw const titlebar, MONITOR_DEFAULTTONULL) };
+    if hmon.is_invalid() {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized and `hmon` is a valid monitor handle.
+    if !unsafe { GetMonitorInfoW(hmon, &raw mut info) }.as_bool() {
+        return true;
+    }
+    let work = info.rcWork;
+    let overlap_x = titlebar.right.min(work.right) - titlebar.left.max(work.left);
+    let overlap_y = titlebar.bottom.min(work.bottom) - titlebar.top.max(work.top);
+    overlap_x >= 100 && overlap_y >= 20
+}
+
+#[cfg(not(windows))]
+fn rect_intersects_any_monitor(_left: i32, _top: i32, _right: i32, _bottom: i32) -> bool {
+    true
+}
+
+/// Lightweight UI preferences persisted to `%LOCALAPPDATA%\OpenXiaomiBuds\ui_prefs.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    #[serde(default)]
+    pub active_tab: ActiveTab,
+    #[serde(default)]
+    pub window_placement: Option<SavedWindowPlacement>,
+}
+
+/// Complete UI state rendered by the `WinUI` 3 desktop dashboard.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AppState {
+    pub active_tab: ActiveTab,
+    pub saved_window_placement: Option<SavedWindowPlacement>,
+    pub paired_devices: Vec<PairedDevice>,
+    pub selected_device_id: Option<String>,
+    pub session_generation: u64,
+    pub persisted_device_id: Option<String>,
+    pub auto_connect_attempted: bool,
+    pub device_name: String,
+    pub status: ConnectionStatus,
+    pub status_banner: Option<(BannerSeverity, String)>,
+    pub banner_generation: u64,
+    pub vid_pid: Option<(u16, u16)>,
+    pub color_type: Option<u8>,
+    pub firmware_left: Option<FirmwareVersion>,
+    pub firmware_right: Option<FirmwareVersion>,
+    pub edr_address: Option<[u8; 6]>,
+    pub ble_address: Option<[u8; 6]>,
+    pub serial_number: Option<String>,
+
+    // Telemetry
+    pub battery: BatterySnapshot,
+    pub battery_from_advert_only: bool,
+
+    // Read-verified config IDs for the current session
+    pub verified_configs: HashSet<u16>,
+    pub initial_probe_done: bool,
+
+    pub initial_focus_sink_active: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let prefs = load_ui_prefs();
+        Self {
+            active_tab: prefs.active_tab,
+            saved_window_placement: prefs
+                .window_placement
+                .filter(SavedWindowPlacement::is_valid),
+            paired_devices: Vec::new(),
+            selected_device_id: None,
+            session_generation: 0,
+            persisted_device_id: load_last_device_id(),
+            auto_connect_attempted: false,
+            device_name: "Xiaomi Earbuds".to_string(),
+            status: ConnectionStatus::Disconnected,
+            status_banner: None,
+            banner_generation: 0,
+            vid_pid: None,
+            color_type: None,
+            firmware_left: None,
+            firmware_right: None,
+            edr_address: None,
+            ble_address: None,
+            serial_number: None,
+            battery: BatterySnapshot::default(),
+            battery_from_advert_only: false,
+            verified_configs: HashSet::new(),
+            initial_probe_done: false,
+            initial_focus_sink_active: true,
+        }
+    }
+}
+
+impl AppState {
+    pub fn is_connected(&self) -> bool {
+        matches!(self.status, ConnectionStatus::Connected(_))
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        matches!(self.status, ConnectionStatus::Connecting)
+    }
+
+    /// Returns `true` when the user should see a Retry/Refresh trigger (disconnected or failed).
+    pub fn show_retry_controls(&self) -> bool {
+        matches!(
+            self.status,
+            ConnectionStatus::Disconnected | ConnectionStatus::Error(_)
+        )
+    }
+
+    /// Sets the active `InfoBar` banner and returns its monotonic generation token.
+    pub fn set_banner(&mut self, severity: BannerSeverity, message: impl Into<String>) -> u64 {
+        self.banner_generation = self.banner_generation.wrapping_add(1);
+        self.status_banner = Some((severity, message.into()));
+        self.banner_generation
+    }
+
+    /// Clears the active `InfoBar` banner.
+    pub fn clear_banner(&mut self) {
+        self.banner_generation = self.banner_generation.wrapping_add(1);
+        self.status_banner = None;
+    }
+
+    /// Resets per-session device settings before populating state for a new connection.
+    ///
+    /// When `preserve_visual` is `true` (reconnecting to the same device), device visual identity
+    /// fields stay populated so the sidebar never flickers.
+    pub fn reset_device_state(&mut self, preserve_visual: bool) {
+        if !preserve_visual {
+            self.vid_pid = None;
+            self.color_type = None;
+            self.firmware_left = None;
+            self.firmware_right = None;
+            self.serial_number = None;
+        }
+        self.edr_address = None;
+        self.ble_address = None;
+        self.verified_configs.clear();
+        self.initial_probe_done = false;
+    }
+
+    pub fn matches_selected_address(&self, ble_address: u64) -> bool {
+        let Some(selected_id) = self.selected_device_id.as_deref() else {
+            return false;
+        };
+        self.paired_devices
+            .iter()
+            .find(|d| d.id == selected_id)
+            .is_some_and(|d| {
+                d.ble_address == Some(ble_address) || d.edr_address == Some(ble_address)
+            })
+    }
+
+    /// Connected Bluetooth model display name.
+    pub fn resolved_model_display(&self) -> Option<String> {
+        self.is_connected()
+            .then(|| self.device_name.trim())
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Formats the primary Bluetooth MAC address (EDR from `0x09`, falling back to paired device).
+    pub fn resolved_mac_address(&self) -> Option<String> {
+        if let Some(b) = self.edr_address {
+            let addr = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
+            return Some(format_mac(addr));
+        }
+        let selected = self
+            .selected_device_id
+            .as_deref()
+            .and_then(|id| self.paired_devices.iter().find(|d| d.id == id))?;
+        selected
+            .edr_address
+            .or(selected.ble_address)
+            .map(format_mac)
+    }
+
+    pub fn transport_label(&self) -> &'static str {
+        match self.status {
+            ConnectionStatus::Disconnected | ConnectionStatus::Error(_) => "Disconnected",
+            ConnectionStatus::Connecting => "Connecting…",
+            ConnectionStatus::Connected(_) => "Connected",
+        }
+    }
+
+    pub fn ui_prefs(&self) -> UiPrefs {
+        UiPrefs {
+            active_tab: self.active_tab,
+            window_placement: self.saved_window_placement,
+        }
+    }
+}
+
+/// User actions and background Bluetooth events handled on the `WinUI` 3 UI thread.
+#[derive(Debug, Clone)]
+pub enum AppMessage {
+    ClearInitialFocusSink,
+    SelectTab(ActiveTab),
+    DismissBanner,
+    AutoDismissBanner(u64),
+    RefreshDevices,
+    SelectDevice(String),
+    ConnectClicked,
+    WindowPlacementChanged(SavedWindowPlacement),
+
+    // Background worker -> UI events
+    DevicesLoaded(Vec<PairedDevice>),
+    RefreshDevicesFailed(String),
+    PassiveAdvertSeen {
+        ble_address: u64,
+        battery: BatterySnapshot,
+    },
+    SessionConnected {
+        generation: u64,
+        transport: TransportKind,
+        vid: Option<u16>,
+        pid: Option<u16>,
+        color_type: Option<u8>,
+        battery: Option<BatterySnapshot>,
+    },
+    RunInfoLoaded {
+        generation: u64,
+        edr_address: Option<[u8; 6]>,
+        ble_address: Option<[u8; 6]>,
+    },
+    ConnectUnreachable {
+        generation: u64,
+    },
+    SessionDisconnected {
+        generation: u64,
+        reason: String,
+    },
+    BatteryUpdated {
+        generation: u64,
+        battery: BatterySnapshot,
+    },
+    ConfigUpdated {
+        generation: u64,
+        config_id: u16,
+        value: Vec<u8>,
+    },
+    InitialProbeCompleted {
+        generation: u64,
+    },
+    ErrorOccurred {
+        generation: u64,
+        message: String,
+    },
+}
+
+/// Shared `%LOCALAPPDATA%\OpenXiaomiBuds` directory used for caches and persisted state.
+pub fn app_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("OpenXiaomiBuds"))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn last_device_path() -> Option<PathBuf> {
+    app_data_dir().map(|dir| dir.join("last_device.txt"))
+}
+
+pub fn load_last_device_id() -> Option<String> {
+    let raw = last_device_path().and_then(|p| std::fs::read_to_string(p).ok())?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub fn save_last_device_id(id: &str) {
+    let Some(path) = last_device_path() else {
+        return;
+    };
+    atomic_write(&path, id.as_bytes());
+}
+
+fn ui_prefs_path() -> Option<PathBuf> {
+    app_data_dir().map(|dir| dir.join("ui_prefs.json"))
+}
+
+pub fn load_ui_prefs() -> UiPrefs {
+    let Some(path) = ui_prefs_path() else {
+        return UiPrefs::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return UiPrefs::default();
+    };
+    serde_json::from_str::<UiPrefs>(&raw).unwrap_or_default()
+}
+
+pub fn save_ui_prefs(prefs: &UiPrefs) {
+    let Some(path) = ui_prefs_path() else {
+        return;
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
+        atomic_write(&path, &bytes);
+    }
+}

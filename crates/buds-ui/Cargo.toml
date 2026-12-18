@@ -1,0 +1,32 @@
+[package]
+name = "buds-ui"
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OpenXiaomiBuds - Unofficial native Windows 10/11 WinUI 3 companion for Xiaomi and Redmi TWS earbuds"
+
+[[bin]]
+name = "OpenXiaomiBuds"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+buds-protocol.workspace = true
+buds-transport.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+] }
+windows-core.workspace = true
+windows-reactor.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+windows-reactor-setup.workspace = true
