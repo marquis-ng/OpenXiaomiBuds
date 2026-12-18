@@ -7,10 +7,12 @@
 //! - [`tlv`]: Distinct Device-Config (2-byte type), Target-Info (1-byte type), and Run-Info TLV codecs.
 //! - [`advert`]: Passive BLE `0xFD2D` Fast Connect service-data parser.
 //! - [`models`]: Domain models for battery, noise control, EQ, spatial audio, gestures, and device info.
+//! - [`commands`]: In-scope read/write command builders, parsers, and hard write-safety allowlist.
 
 pub mod advert;
 pub mod auth;
 pub mod cipher;
+pub mod commands;
 pub mod frame;
 pub mod models;
 pub mod tlv;
@@ -73,6 +75,18 @@ pub enum ProtocolError {
 
     #[error("authentication failed: {0}")]
     AuthFailed(&'static str),
+
+    #[error("write blocked by safety policy: config 0x{0:04X} is not in the verified allowlist")]
+    WriteDisallowed(u16),
+
+    #[error("write blocked by safety policy: vendor type 0x{0:02X} is not allowed")]
+    VendorWriteDisallowed(u8),
+
+    #[error("invalid value for field {field}: {detail}")]
+    InvalidValue {
+        field: &'static str,
+        detail: &'static str,
+    },
 
     #[error("invalid 0xFD2D advertisement payload")]
     InvalidAdvertisement,

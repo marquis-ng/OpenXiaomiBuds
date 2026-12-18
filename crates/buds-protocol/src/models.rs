@@ -811,6 +811,23 @@ pub enum FitTestKind {
 }
 
 impl FitTestKind {
+    /// Writable `SET_DEVICE_CONFIG` (`0xF2`) ID used to start (`[0x01]`) and stop (`[0x00]`) the test.
+    pub const fn control_config_id(self) -> u16 {
+        match self {
+            Self::EarTip => crate::commands::config_id::FIT_TEST_CONTROL,
+            Self::EarCanal => crate::commands::config_id::EAR_FIT_TEST,
+        }
+    }
+
+    /// `NOTIFY_DEVICE_CONFIG` (`0xF4`) ID on which firmware reports readiness (`3`), errors (`9`/`10`),
+    /// and final per-ear seal quality (`1`/`2`/`4`).
+    pub const fn result_config_id(self) -> u16 {
+        match self {
+            Self::EarTip => crate::commands::config_id::FIT_TEST_RESULT,
+            Self::EarCanal => crate::commands::config_id::EAR_CANAL_FIT_RESULT,
+        }
+    }
+
     /// Section title for this fit test flow.
     pub const fn title(self) -> &'static str {
         match self {
