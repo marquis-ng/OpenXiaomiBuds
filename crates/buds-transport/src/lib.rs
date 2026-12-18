@@ -2,12 +2,15 @@
 //!
 //! Transport preference:
 //! - Primary: BLE GATT (`0000AF00`, `AF05`/`AF06` fallback `AF07`/`AF08`) with raw auth.
+//! - Passive discovery: BLE `0xFD2D` advertisement watcher (`Passive` mode, AD section `0x16`).
 
+pub mod ble_adv;
 pub mod ble_gatt;
 #[cfg(windows)]
 pub(crate) mod winrt_async;
 
 use buds_protocol::ProtocolError;
+use buds_protocol::advert::FastConnectAdvert;
 use thiserror::Error;
 
 /// Active transport kind for a control session.
@@ -144,6 +147,14 @@ pub fn is_xiaomi_earbud_candidate(meta: &DeviceFilterMeta) -> bool {
     }
 
     false
+}
+
+/// Passive `0xFD2D` advertisement event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvertEvent {
+    pub ble_address: u64,
+    pub rssi_dbm: i16,
+    pub advert: FastConnectAdvert,
 }
 
 #[derive(Debug, Error)]
