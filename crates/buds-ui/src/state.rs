@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
-use buds_protocol::models::{BatterySnapshot, CommuteMode, FirmwareVersion, NoiseMode, WearStatus};
+use buds_protocol::models::{
+    BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FirmwareVersion, NoiseMode,
+    NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, WearStatus,
+};
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +33,13 @@ pub enum BannerSeverity {
 pub enum ActiveTab {
     #[default]
     Noise,
+    Sound,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmDialog {
+    ResetCustomEq,
 }
 
 /// Persisted outer-window placement in physical screen pixels.
@@ -134,6 +143,7 @@ pub struct AppState {
     pub battery: BatterySnapshot,
     pub battery_from_advert_only: bool,
     pub wear_status: Option<WearStatus>,
+    pub bluetooth_96k_blocked: bool,
 
     // Read-verified config IDs for the current session
     pub verified_configs: HashSet<u16>,
@@ -149,6 +159,18 @@ pub struct AppState {
     pub personalized_anc: bool,
     pub commute_mode: CommuteMode,
 
+    // Audio
+    pub eq_preset: EqPreset,
+    pub custom_eq: Option<CustomEqState>,
+    pub spatial: SpatialConfig,
+    pub spatial_audio_mode: SpatialAudioMode,
+    pub scene: Option<SoundScene>,
+    pub notification_sound: bool,
+    pub notification_volume: Option<NotificationVolume>,
+    pub adaptive_volume: bool,
+    pub enhanced_sound: bool,
+
+    pub pending_dialog: Option<ConfirmDialog>,
     /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
     pub toggle_revert_gen: u64,
     pub initial_focus_sink_active: bool,
@@ -181,6 +203,7 @@ impl Default for AppState {
             battery: BatterySnapshot::default(),
             battery_from_advert_only: false,
             wear_status: None,
+            bluetooth_96k_blocked: false,
             verified_configs: HashSet::new(),
             initial_probe_done: false,
             noise_mode: NoiseMode::Off,
@@ -191,6 +214,16 @@ impl Default for AppState {
             adaptive_sense: false,
             personalized_anc: false,
             commute_mode: CommuteMode::Off,
+            eq_preset: EqPreset::Balanced,
+            custom_eq: None,
+            spatial: SpatialConfig::default(),
+            spatial_audio_mode: SpatialAudioMode::Xiaomi,
+            scene: None,
+            notification_sound: false,
+            notification_volume: None,
+            adaptive_volume: false,
+            enhanced_sound: false,
+            pending_dialog: None,
             toggle_revert_gen: 0,
             initial_focus_sink_active: true,
         }
@@ -242,6 +275,7 @@ impl AppState {
         self.edr_address = None;
         self.ble_address = None;
         self.wear_status = None;
+        self.bluetooth_96k_blocked = false;
         self.verified_configs.clear();
         self.initial_probe_done = false;
         self.noise_mode = NoiseMode::Off;
@@ -252,6 +286,16 @@ impl AppState {
         self.adaptive_sense = false;
         self.personalized_anc = false;
         self.commute_mode = CommuteMode::Off;
+        self.eq_preset = EqPreset::Balanced;
+        self.custom_eq = None;
+        self.spatial = SpatialConfig::default();
+        self.spatial_audio_mode = SpatialAudioMode::Xiaomi;
+        self.scene = None;
+        self.notification_sound = false;
+        self.notification_volume = None;
+        self.adaptive_volume = false;
+        self.enhanced_sound = false;
+        self.pending_dialog = None;
     }
 
     pub fn can_write_config(&self, config_id: u16) -> bool {
@@ -264,6 +308,11 @@ impl AppState {
             return false;
         }
         true
+    }
+
+    /// Whether head tracking is supported (requires `0x001D`).
+    pub fn supports_head_tracking(&self) -> bool {
+        self.can_write_config(config_id::SPATIAL_AUDIO)
     }
 
     pub fn active_noise_level(&self) -> u8 {
@@ -287,6 +336,9 @@ impl AppState {
             config_id::AUTO_NOISE => Some(&mut self.auto_noise),
             config_id::ADAPTIVE_SENSE => Some(&mut self.adaptive_sense),
             config_id::PERSONALIZED_ANC => Some(&mut self.personalized_anc),
+            config_id::NOTIFICATION_SOUND => Some(&mut self.notification_sound),
+            config_id::ADAPTIVE_VOLUME => Some(&mut self.adaptive_volume),
+            config_id::ENHANCED_SOUND => Some(&mut self.enhanced_sound),
             _ => None,
         }
     }
@@ -364,6 +416,20 @@ pub enum AppMessage {
         enabled: bool,
     },
     SetCommuteMode(CommuteMode),
+    SetEqPreset(EqPreset),
+    SetCustomEqBand {
+        index: usize,
+        gain_db: i8,
+    },
+    RequestResetCustomEq,
+    ResetCustomEq,
+    SetSpatialAudio(bool),
+    SetSpatialAudioMode(SpatialAudioMode),
+    SetHeadTracking(bool),
+    SetVirtualSurround(bool),
+    SetScene(Option<SoundScene>),
+    SetNotificationVolume(u8),
+    DialogClosed(bool),
 
     // Background worker -> UI events
     DevicesLoaded(Vec<PairedDevice>),

@@ -1,29 +1,36 @@
 //! Native Windows 11 `WinUI` 3 views built with `windows-reactor` (`0.101.0`).
 
 mod about;
+mod audio;
 mod hero;
 mod noise;
 
 use std::time::{Duration, Instant};
 
-use crate::bridge::{BluetoothBridge, WorkerCommand};
+use crate::bridge::{BluetoothBridge, SpatialSceneSync, WorkerCommand};
 use crate::state::{
-    ActiveTab, AppMessage, AppState, BannerSeverity, ConnectionStatus, SavedWindowPlacement,
-    save_last_device_id, save_ui_prefs,
+    ActiveTab, AppMessage, AppState, BannerSeverity, ConfirmDialog, ConnectionStatus,
+    SavedWindowPlacement, save_last_device_id, save_ui_prefs,
 };
 use buds_protocol::commands::{
-    config_id, parse_commute_mode_with_cause, parse_firmware_versions, parse_noise_level,
-    parse_serial_number, parse_wear_status,
+    DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, config_id,
+    parse_bluetooth_info_96k_blocked, parse_commute_mode_with_cause, parse_custom_eq,
+    parse_firmware_versions, parse_noise_level, parse_notification_volume, parse_scene_value,
+    parse_serial_number, parse_spatial_audio_mode, parse_wear_status,
 };
-use buds_protocol::models::{BatterySnapshot, CommuteMode, NoiseMode, WearStatus};
+use buds_protocol::models::{
+    BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, NoiseMode, NotificationVolume,
+    SoundScene, SpatialAudioMode, SpatialConfig, WearStatus,
+};
 use buds_transport::PairedDevice;
 use windows_reactor::{
-    Border, Brush, Button, ButtonStyle, Component, ComponentContext, ComponentTimer, CornerRadius,
-    FocusEventInfo, FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar,
-    InfoBarSeverity, Key, KeyedView, ProgressRing, ScrollView, ScrollingContentOrientation,
-    ScrollingScrollBarVisibility, StackPanel, SystemBackdrop, TextAlignment, TextBlock,
-    TextWrapping, ThemeBrush, ThemeTransition, Thickness, TitleBar, ToggleSwitch,
-    VerticalAlignment, View, ViewContext, WindowConstraints, WindowPlacement, WindowVisuals, keyed,
+    Border, Brush, Button, ButtonStyle, Component, ComponentContext, ComponentTimer, ContentDialog,
+    ContentDialogButton, ContentDialogExt, ContentDialogResult, CornerRadius, FocusEventInfo,
+    FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar, InfoBarSeverity, Key,
+    KeyedView, ProgressRing, ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility,
+    StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextWrapping, ThemeBrush,
+    ThemeTransition, Thickness, TitleBar, ToggleSwitch, VerticalAlignment, View, ViewContext,
+    WindowConstraints, WindowPlacement, WindowVisuals, keyed,
 };
 
 const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
@@ -31,12 +38,14 @@ const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
 
 pub(crate) const SIDEBAR_WIDTH: f64 = 272.0;
 pub(crate) const ICON_COL_WIDTH: f64 = 24.0;
+pub(crate) const COMBOBOX_MIN_WIDTH: f64 = 156.0;
 
 /// Distinct Segoe Fluent Icons glyphs used across the dashboard.
 pub(crate) mod glyphs {
     pub const LIST: &str = "\u{E8FD}";
     pub const REFRESH: &str = "\u{E72C}";
     pub const EARBUDS: &str = "\u{E7F6}";
+    pub const SOUND: &str = "\u{E8D6}";
     pub const INFO: &str = "\u{E946}";
     pub const CHARGING: &str = "\u{E945}";
     pub const TRANSPARENCY: &str = "\u{E767}";
@@ -44,6 +53,15 @@ pub(crate) mod glyphs {
     pub const SMART_ANC: &str = "\u{F4A5}";
     pub const ADAPTIVE_ANC: &str = "\u{E9D9}";
     pub const PERSONALIZED_ANC: &str = "\u{E77B}";
+    pub const EQUALIZER: &str = "\u{E9E9}";
+    pub const SURROUND: &str = "\u{E7F5}";
+    pub const SPATIAL: &str = "\u{F0EE}";
+    pub const AUDIO_MODE: &str = "\u{E95B}";
+    pub const HEAD_TRACKING: &str = "\u{E809}";
+    pub const PROMPTS: &str = "\u{EA8F}";
+    pub const ADAPTIVE_SOUND: &str = "\u{E9D9}";
+    pub const ADAPTIVE_VOLUME: &str = "\u{E995}";
+    pub const ENHANCED_SOUND: &str = "\u{E794}";
 }
 
 /// Content returned by a detail tab: either a scrollable list of cards or a vertically
@@ -395,6 +413,26 @@ pub(crate) fn bool_config_callback(
     })
 }
 
+pub(crate) fn default_custom_eq_bands() -> Vec<EqBand> {
+    DEFAULT_CUSTOM_EQ_FREQS_HZ
+        .iter()
+        .map(|&freq_hz| EqBand {
+            freq_hz,
+            gain_db: 0,
+        })
+        .collect()
+}
+
+fn default_custom_eq() -> CustomEqState {
+    CustomEqState {
+        mode: 0x0A,
+        gain_bound: DEFAULT_CUSTOM_EQ_GAIN_BOUND,
+        eq_id: 1,
+        name: String::new(),
+        bands: default_custom_eq_bands(),
+    }
+}
+
 fn noise_mode_wear_warning(mode: NoiseMode, w: WearStatus) -> Option<&'static str> {
     match mode {
         NoiseMode::Anc => {
@@ -422,6 +460,8 @@ pub struct BudsDashboard {
     bridge: Option<BluetoothBridge>,
     banner_timer: Option<ComponentTimer>,
     last_noise_drag: Option<Instant>,
+    last_eq_drag: Option<Instant>,
+    last_notif_vol_drag: Option<Instant>,
 }
 
 impl BudsDashboard {
@@ -471,6 +511,8 @@ impl BudsDashboard {
         self.state.status = ConnectionStatus::Connecting;
         self.clear_banner();
         self.last_noise_drag = None;
+        self.last_eq_drag = None;
+        self.last_notif_vol_drag = None;
         self.send_worker(WorkerCommand::Connect {
             device: dev,
             generation,
@@ -666,6 +708,230 @@ impl BudsDashboard {
                 }
                 self.send_worker(WorkerCommand::SetCommuteMode(mode));
             }
+            AppMessage::SetNotificationVolume(level) => {
+                if !self.state.is_connected() {
+                    return;
+                }
+                let mut vol = self.state.notification_volume.unwrap_or_default();
+                let clamped = level.clamp(vol.min, vol.max);
+                if vol.current == clamped {
+                    return;
+                }
+                vol.current = clamped;
+                self.state.notification_volume = Some(vol);
+                self.last_notif_vol_drag = Some(Instant::now());
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetNotificationVolume(clamped));
+            }
+            AppMessage::SetEqPreset(_)
+            | AppMessage::SetCustomEqBand { .. }
+            | AppMessage::RequestResetCustomEq
+            | AppMessage::ResetCustomEq
+            | AppMessage::SetSpatialAudio(_)
+            | AppMessage::SetSpatialAudioMode(_)
+            | AppMessage::SetHeadTracking(_)
+            | AppMessage::SetVirtualSurround(_)
+            | AppMessage::SetScene(_) => self.handle_audio_action(&msg, ctx),
+            AppMessage::DialogClosed(confirmed) => {
+                let Some(dialog) = self.state.pending_dialog.take() else {
+                    return;
+                };
+                if !confirmed || !self.state.is_connected() {
+                    return;
+                }
+                match dialog {
+                    ConfirmDialog::ResetCustomEq => {
+                        self.handle_audio_action(&AppMessage::ResetCustomEq, ctx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_audio_action(&mut self, msg: &AppMessage, ctx: &ComponentContext<Self>) {
+        if !self.state.is_connected() {
+            return;
+        }
+        match msg {
+            AppMessage::SetEqPreset(preset) => {
+                let preset = *preset;
+                let same_preset = preset == self.state.eq_preset
+                    || (preset == EqPreset::Balanced
+                        && self.state.eq_preset == EqPreset::BalancedAlt);
+                if self.state.spatial.spatial_enabled() || same_preset {
+                    return;
+                }
+                self.last_eq_drag = None;
+                self.state.eq_preset = preset;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetEqPreset(preset));
+            }
+            AppMessage::SetCustomEqBand { index, gain_db } => {
+                if self.state.spatial.spatial_enabled()
+                    || self.state.eq_preset != EqPreset::Personalized
+                {
+                    return;
+                }
+                let (index, gain_db) = (*index, *gain_db);
+                let eq = self.state.custom_eq.get_or_insert_with(default_custom_eq);
+                if eq.bands.is_empty() {
+                    eq.bands = default_custom_eq_bands();
+                }
+                let bound = i8::try_from(eq.gain_bound)
+                    .unwrap_or(i8::try_from(DEFAULT_CUSTOM_EQ_GAIN_BOUND).unwrap_or(10));
+                let clamped = gain_db.clamp(-bound, bound);
+                let Some(band) = eq.bands.get_mut(index) else {
+                    return;
+                };
+                if band.gain_db == clamped {
+                    return;
+                }
+                band.gain_db = clamped;
+                let bands = eq.bands.clone();
+                self.last_eq_drag = Some(Instant::now());
+                self.clear_banner();
+                self.send_worker(WorkerCommand::PreviewCustomEq(bands));
+            }
+            AppMessage::RequestResetCustomEq => {
+                if self.state.spatial.spatial_enabled()
+                    || self.state.eq_preset != EqPreset::Personalized
+                {
+                    return;
+                }
+                self.state.pending_dialog = Some(ConfirmDialog::ResetCustomEq);
+            }
+            AppMessage::ResetCustomEq => {
+                if self.state.spatial.spatial_enabled()
+                    || self.state.eq_preset != EqPreset::Personalized
+                {
+                    return;
+                }
+                self.last_eq_drag = None;
+                if let Some(eq) = self.state.custom_eq.as_mut() {
+                    for band in &mut eq.bands {
+                        band.gain_db = 0;
+                    }
+                }
+                self.clear_banner();
+                self.send_worker(WorkerCommand::ResetCustomEq);
+            }
+            AppMessage::SetSpatialAudio(enabled) => {
+                let enabled = *enabled;
+                if !self.state.can_write_config(config_id::SPATIAL_AUDIO)
+                    || enabled == self.state.spatial.spatial_enabled()
+                {
+                    return;
+                }
+                if enabled && self.state.bluetooth_96k_blocked {
+                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                    self.show_banner(
+                        ctx,
+                        BannerSeverity::Warning,
+                        "Dimensional audio isn't supported by this encoding format",
+                    );
+                    return;
+                }
+                let mut next = self.state.spatial.with_spatial_enabled(enabled);
+                if enabled && next.virtual_surround_enabled() {
+                    next = next.with_virtual_surround(false);
+                    if self.state.can_write_config(config_id::VIRTUAL_SURROUND) {
+                        self.send_worker(WorkerCommand::SetVirtualSurround(false));
+                    }
+                }
+                self.state.spatial = next;
+                let scene = if enabled {
+                    if self.state.spatial_audio_mode == SpatialAudioMode::Xiaomi
+                        && self.state.can_write_config(config_id::SCENE_RENDERING)
+                        && self.state.scene.is_none()
+                    {
+                        self.state.scene = Some(SoundScene::Standard);
+                        SpatialSceneSync::Activate(SoundScene::Standard)
+                    } else {
+                        SpatialSceneSync::Unchanged
+                    }
+                } else {
+                    self.state.scene = None;
+                    SpatialSceneSync::Clear
+                };
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetSpatial {
+                    config: next,
+                    scene,
+                });
+            }
+            AppMessage::SetSpatialAudioMode(mode) => {
+                let mode = *mode;
+                if !self
+                    .state
+                    .can_write_config(config_id::DOLBY_AUDIO_SPATIAL_MODE)
+                    || !self.state.spatial.spatial_enabled()
+                    || mode == self.state.spatial_audio_mode
+                {
+                    return;
+                }
+                self.state.spatial_audio_mode = mode;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetSpatialAudioMode(mode));
+            }
+            AppMessage::SetHeadTracking(enabled) => {
+                let enabled = *enabled;
+                if !self.state.spatial.spatial_enabled()
+                    || self.state.spatial_audio_mode != SpatialAudioMode::Xiaomi
+                    || self.state.bluetooth_96k_blocked
+                    || enabled == self.state.spatial.head_tracking_enabled()
+                {
+                    return;
+                }
+                let next = self.state.spatial.with_head_tracking(enabled);
+                self.state.spatial = next;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetSpatial {
+                    config: next,
+                    scene: SpatialSceneSync::Unchanged,
+                });
+            }
+            AppMessage::SetVirtualSurround(enabled) => {
+                let enabled = *enabled;
+                if !self.state.can_write_config(config_id::VIRTUAL_SURROUND)
+                    || enabled == self.state.spatial.virtual_surround_enabled()
+                {
+                    return;
+                }
+                if enabled && self.state.spatial.spatial_enabled() {
+                    let off = self
+                        .state
+                        .spatial
+                        .with_spatial_enabled(false)
+                        .with_virtual_surround(true);
+                    self.state.spatial = off;
+                    self.state.scene = None;
+                    if self.state.can_write_config(config_id::SPATIAL_AUDIO) {
+                        self.send_worker(WorkerCommand::SetSpatial {
+                            config: off,
+                            scene: SpatialSceneSync::Clear,
+                        });
+                    }
+                } else {
+                    self.state.spatial = self.state.spatial.with_virtual_surround(enabled);
+                }
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetVirtualSurround(enabled));
+            }
+            AppMessage::SetScene(scene) => {
+                let scene = *scene;
+                if !self.state.spatial.spatial_enabled()
+                    || self.state.spatial_audio_mode != SpatialAudioMode::Xiaomi
+                    || self.state.bluetooth_96k_blocked
+                    || scene == self.state.scene
+                {
+                    return;
+                }
+                self.state.scene = scene;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::SetScene(scene));
+            }
             _ => {}
         }
     }
@@ -753,6 +1019,8 @@ impl BudsDashboard {
                 battery,
             } if generation == current_gen => {
                 self.last_noise_drag = None;
+                self.last_eq_drag = None;
+                self.last_notif_vol_drag = None;
                 self.state.reset_device_state(true);
                 self.state.status = ConnectionStatus::Connected(transport);
                 if let Some(sel_id) = self.state.selected_device_id.as_deref() {
@@ -798,12 +1066,17 @@ impl BudsDashboard {
             }
             AppMessage::ConnectUnreachable { generation } if generation == current_gen => {
                 self.last_noise_drag = None;
+                self.last_eq_drag = None;
+                self.last_notif_vol_drag = None;
                 self.state.status = ConnectionStatus::Disconnected;
+                self.state.pending_dialog = None;
                 self.clear_banner();
             }
             AppMessage::SessionDisconnected { generation, reason } if generation == current_gen => {
                 tracing::debug!(%reason, "session disconnected");
                 self.last_noise_drag = None;
+                self.last_eq_drag = None;
+                self.last_notif_vol_drag = None;
                 self.state.status = ConnectionStatus::Disconnected;
                 if let Some(sel_id) = self.state.selected_device_id.as_deref() {
                     for dev in &mut self.state.paired_devices {
@@ -833,9 +1106,20 @@ impl BudsDashboard {
                 let dragging_noise = self
                     .last_noise_drag
                     .is_some_and(|t| t.elapsed() < SLIDER_DRAG_SUPPRESS_WINDOW);
-                if let Some(info_notice) =
-                    apply_config_update(&mut self.state, id, &value, dragging_noise)
-                {
+                let dragging_eq = self
+                    .last_eq_drag
+                    .is_some_and(|t| t.elapsed() < SLIDER_DRAG_SUPPRESS_WINDOW);
+                let dragging_notif_vol = self
+                    .last_notif_vol_drag
+                    .is_some_and(|t| t.elapsed() < SLIDER_DRAG_SUPPRESS_WINDOW);
+                if let Some(info_notice) = apply_config_update(
+                    &mut self.state,
+                    id,
+                    &value,
+                    dragging_noise,
+                    dragging_eq,
+                    dragging_notif_vol,
+                ) {
                     self.show_banner(ctx, BannerSeverity::Info, info_notice);
                 }
             }
@@ -848,6 +1132,8 @@ impl BudsDashboard {
             } if generation == current_gen => {
                 // Allow error-revert slider readbacks to take effect immediately.
                 self.last_noise_drag = None;
+                self.last_eq_drag = None;
+                self.last_notif_vol_drag = None;
                 if matches!(self.state.status, ConnectionStatus::Connecting) {
                     self.state.status = ConnectionStatus::Error(message.clone());
                 }
@@ -879,6 +1165,8 @@ impl Component for BudsDashboard {
             bridge: Some(bridge),
             banner_timer: None,
             last_noise_drag: None,
+            last_eq_drag: None,
+            last_notif_vol_drag: None,
         }
     }
 
@@ -941,6 +1229,7 @@ impl Component for BudsDashboard {
         let sidebar = hero::render_sidebar(state, ctx);
         let (tab_key, tab_title, tab_body) = match state.active_tab {
             ActiveTab::Noise => ("tab-noise", "Noise control", noise::render(state, ctx)),
+            ActiveTab::Sound => ("tab-sound", "Sound", audio::render(state, ctx)),
             ActiveTab::About => ("tab-about", "About earphones", about::render(state)),
         };
 
@@ -1027,15 +1316,41 @@ impl Component for BudsDashboard {
                 title_bar,
                 Border::new().grid_row(1).content(root),
             ));
-        frame.into()
+
+        let mut dialog = ContentDialog::new()
+            .is_open(state.pending_dialog.is_some())
+            .close_button_text("Cancel")
+            .on_closed(ctx.callback(|res: ContentDialogResult| {
+                AppMessage::DialogClosed(res == ContentDialogResult::Primary)
+            }));
+        match state.pending_dialog {
+            Some(ConfirmDialog::ResetCustomEq) => {
+                dialog = dialog
+                    .title("Clear parameters now?")
+                    .primary_button_text("Continue")
+                    .is_primary_button_enabled(true)
+                    .default_button(ContentDialogButton::Close);
+            }
+            None => {
+                dialog = dialog
+                    .title("")
+                    .is_primary_button_enabled(false)
+                    .default_button(ContentDialogButton::Close);
+            }
+        }
+
+        frame.content_dialog(dialog)
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_config_update(
     state: &mut AppState,
     id: u16,
     val: &[u8],
     dragging_noise: bool,
+    dragging_eq: bool,
+    dragging_notif_vol: bool,
 ) -> Option<&'static str> {
     let mut notice: Option<&'static str> = None;
     match id {
@@ -1057,15 +1372,42 @@ fn apply_config_update(
         | config_id::AUTO_NOISE
         | config_id::ADAPTIVE_SENSE
         | config_id::PERSONALIZED_ANC
+        | config_id::NOTIFICATION_SOUND
+        | config_id::ADAPTIVE_VOLUME
+        | config_id::ENHANCED_SOUND
             if !val.is_empty() =>
         {
             if let Some(slot) = state.bool_config_mut(id) {
                 *slot = val[0] != 0;
             }
         }
+        config_id::NOTIFICATION_VOLUME => {
+            if let Some(parsed) = parse_notification_volume(val, state.notification_volume) {
+                if dragging_notif_vol {
+                    // Keep the user's dragged current level while still accepting min/max/recommended bounds.
+                    let prev_current = state
+                        .notification_volume
+                        .map_or(parsed.current, |v| v.current);
+                    state.notification_volume = Some(NotificationVolume {
+                        current: prev_current.clamp(parsed.min, parsed.max),
+                        ..parsed
+                    });
+                } else {
+                    state.notification_volume = Some(parsed);
+                }
+            }
+        }
         config_id::WEAR_STATUS => {
             if let Some(wear) = parse_wear_status(val) {
                 state.wear_status = Some(wear);
+            }
+        }
+        config_id::BLUETOOTH_INFO => {
+            state.bluetooth_96k_blocked = parse_bluetooth_info_96k_blocked(val);
+        }
+        config_id::DOLBY_AUDIO_SPATIAL_MODE => {
+            if let Some(mode) = parse_spatial_audio_mode(val) {
+                state.spatial_audio_mode = mode;
             }
         }
         config_id::COMMUTING_IMMERSE if !val.is_empty() => {
@@ -1075,6 +1417,38 @@ fn apply_config_update(
                 if mode == CommuteMode::Off && prev != CommuteMode::Off && cause == Some(0) {
                     notice = Some("Noise cancellation mode changed. Immersive commute is off.");
                 }
+            }
+        }
+        config_id::EQ_PRESET if !val.is_empty() => {
+            if let Some(preset) = EqPreset::from_u8(val[0]) {
+                state.eq_preset = preset;
+            }
+        }
+        config_id::CUSTOM_EQ => {
+            if !dragging_eq && let Some(parsed) = parse_custom_eq(val) {
+                state.custom_eq = Some(parsed);
+            }
+        }
+        config_id::SPATIAL_AUDIO_CONFIG | config_id::SPATIAL_AUDIO if !val.is_empty() => {
+            let prev_vs = state.spatial.virtual_surround_enabled();
+            let mut next = SpatialConfig::from_raw(val[0]);
+            if state
+                .verified_configs
+                .contains(&config_id::VIRTUAL_SURROUND)
+            {
+                next = next.with_virtual_surround(prev_vs);
+            }
+            state.spatial = next;
+            if !state.spatial.spatial_enabled() {
+                state.scene = None;
+            }
+        }
+        config_id::VIRTUAL_SURROUND if !val.is_empty() => {
+            state.spatial = state.spatial.with_virtual_surround(val[0] != 0);
+        }
+        config_id::SCENE_RENDERING => {
+            if let Some(scene) = parse_scene_value(val) {
+                state.scene = scene;
             }
         }
         config_id::FIRMWARE_VERSIONS => {

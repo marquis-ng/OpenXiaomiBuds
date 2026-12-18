@@ -5,8 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use buds_protocol::commands::config_id;
-use buds_protocol::models::{CommuteMode, NoiseMode};
+use buds_protocol::commands::{
+    RESET_CUSTOM_EQ_VALUE, config_id, encode_preview_custom_eq_value, encode_scene_value,
+    encode_select_custom_eq_mode, encode_set_custom_eq_value, parse_bluetooth_info_96k_blocked,
+};
+use buds_protocol::models::{
+    CommuteMode, EqBand, EqPreset, NoiseMode, SoundScene, SpatialAudioMode, SpatialConfig,
+};
 use buds_transport::ble_adv::PassiveAdvertWatcher;
 use buds_transport::ble_gatt::list_paired_devices;
 use buds_transport::session::BudsSession;
@@ -16,6 +21,17 @@ use tokio::sync::mpsc;
 use crate::state::AppMessage;
 
 const NOISE_SLIDER_DEBOUNCE: Duration = Duration::from_millis(200);
+const EQ_SLIDER_DEBOUNCE: Duration = Duration::from_millis(180);
+const EQ_SAVE_DEBOUNCE: Duration = Duration::from_millis(650);
+const NOTIF_VOL_DEBOUNCE: Duration = Duration::from_millis(180);
+
+/// How `0x0036` (`SCENE_RENDERING`) should be synchronized alongside a `0x001D` spatial write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialSceneSync {
+    Unchanged,
+    Activate(SoundScene),
+    Clear,
+}
 
 /// Commands sent from the `WinUI` 3 UI thread to the background Bluetooth runtime.
 #[derive(Debug, Clone)]
@@ -34,7 +50,21 @@ pub enum WorkerCommand {
         config_id: u16,
         value: Vec<u8>,
     },
+    SetNotificationVolume(u8),
+    SetEqPreset(EqPreset),
+    PreviewCustomEq(Vec<EqBand>),
+    SaveCustomEq(Vec<EqBand>),
+    ResetCustomEq,
     SetCommuteMode(CommuteMode),
+    SetSpatial {
+        config: SpatialConfig,
+        /// `Activate(scene)` activates a default `0x36` scene after enabling `0x1D`;
+        /// `Clear` clears `0x36` (`[0x00]`) when turning Dimensional audio off.
+        scene: SpatialSceneSync,
+    },
+    SetVirtualSurround(bool),
+    SetSpatialAudioMode(SpatialAudioMode),
+    SetScene(Option<SoundScene>),
     Shutdown,
 }
 
@@ -171,6 +201,7 @@ struct WorkerCtx {
     evt_rx: mpsc::UnboundedReceiver<SessionEvent>,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_worker_loop<F>(
     cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
     latest_connect_gen: Arc<AtomicU64>,
@@ -187,6 +218,9 @@ async fn run_worker_loop<F>(
         evt_rx,
     };
     let mut pending_noise: DebounceSlot<(NoiseMode, u8)> = DebounceSlot::new(NOISE_SLIDER_DEBOUNCE);
+    let mut pending_eq_preview: DebounceSlot<Vec<EqBand>> = DebounceSlot::new(EQ_SLIDER_DEBOUNCE);
+    let mut pending_eq_save: DebounceSlot<Vec<EqBand>> = DebounceSlot::new(EQ_SAVE_DEBOUNCE);
+    let mut pending_notif_vol: DebounceSlot<u8> = DebounceSlot::new(NOTIF_VOL_DEBOUNCE);
 
     loop {
         tokio::select! {
@@ -218,12 +252,31 @@ async fn run_worker_loop<F>(
                     WorkerCommand::SetNoiseLevel { mode, level } => {
                         pending_noise.schedule((mode, level));
                     }
+                    WorkerCommand::PreviewCustomEq(bands) => {
+                        pending_eq_preview.schedule(bands.clone());
+                        pending_eq_save.schedule(bands);
+                    }
+                    WorkerCommand::SetNotificationVolume(vol) => {
+                        pending_notif_vol.schedule(vol);
+                    }
                     other => {
                         match &other {
-                            WorkerCommand::Connect { .. }
-                            | WorkerCommand::SetNoiseMode(_)
-                            | WorkerCommand::SetCommuteMode(_) => {
+                            WorkerCommand::Connect { .. } => {
                                 pending_noise.clear();
+                                pending_eq_preview.clear();
+                                pending_eq_save.clear();
+                                pending_notif_vol.clear();
+                            }
+                            WorkerCommand::SetNoiseMode(_) | WorkerCommand::SetCommuteMode(_) => {
+                                pending_noise.clear();
+                            }
+                            WorkerCommand::SetEqPreset(_)
+                            | WorkerCommand::ResetCustomEq
+                            | WorkerCommand::SetSpatial { .. }
+                            | WorkerCommand::SetVirtualSurround(_)
+                            | WorkerCommand::SetSpatialAudioMode(_) => {
+                                pending_eq_preview.clear();
+                                pending_eq_save.clear();
                             }
                             _ => {}
                         }
@@ -241,6 +294,33 @@ async fn run_worker_loop<F>(
                     .await;
                 }
             }
+            () = pending_eq_preview.wait() => {
+                if let Some(bands) = pending_eq_preview.take()
+                    && !handle_preview_eq(bands, &mut ctx, &*on_msg).await
+                {
+                    pending_eq_save.clear();
+                }
+            }
+            () = pending_eq_save.wait() => {
+                if let Some(bands) = pending_eq_save.take() {
+                    handle_command(
+                        WorkerCommand::SaveCustomEq(bands),
+                        &mut ctx,
+                        &*on_msg,
+                    )
+                    .await;
+                }
+            }
+            () = pending_notif_vol.wait() => {
+                if let Some(vol) = pending_notif_vol.take() {
+                    handle_command(
+                        WorkerCommand::SetNotificationVolume(vol),
+                        &mut ctx,
+                        &*on_msg,
+                    )
+                    .await;
+                }
+            }
             res = async {
                 if let Some(s) = ctx.session.as_mut() {
                     s.recv_unsolicited().await
@@ -252,6 +332,9 @@ async fn run_worker_loop<F>(
                     tracing::warn!(%err, "control link closed while idle");
                     ctx.session = None;
                     pending_noise.clear();
+                    pending_eq_preview.clear();
+                    pending_eq_save.clear();
+                    pending_notif_vol.clear();
                     on_msg(AppMessage::SessionDisconnected {
                         generation: ctx.generation,
                         reason: err.to_string(),
@@ -352,6 +435,7 @@ async fn read_run_info_and_emit<F: Fn(AppMessage)>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn connect_and_probe<F: Fn(AppMessage)>(
     device: &PairedDevice,
     generation: u64,
@@ -383,11 +467,22 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             let probe_ids = [
                 config_id::NOISE_LEVEL,
                 config_id::WEAR_STATUS,
+                config_id::BLUETOOTH_INFO,
+                config_id::EQ_PRESET,
+                config_id::CUSTOM_EQ,
+                config_id::SPATIAL_AUDIO_CONFIG,
+                config_id::DOLBY_AUDIO_SPATIAL_MODE,
+                config_id::VIRTUAL_SURROUND,
                 config_id::SMART_DENOISE,
                 config_id::AUTO_NOISE,
                 config_id::ADAPTIVE_SENSE,
                 config_id::PERSONALIZED_ANC,
                 config_id::COMMUTING_IMMERSE,
+                config_id::SCENE_RENDERING,
+                config_id::NOTIFICATION_SOUND,
+                config_id::NOTIFICATION_VOLUME,
+                config_id::ADAPTIVE_VOLUME,
+                config_id::ENHANCED_SOUND,
                 config_id::FIRMWARE_VERSIONS,
                 config_id::SERIAL_NUMBER,
             ];
@@ -397,6 +492,31 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                     return;
                 }
                 read_and_emit(&mut s, generation, id, on_msg).await;
+            }
+            if !s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
+                read_and_emit(&mut s, generation, config_id::SPATIAL_AUDIO, on_msg).await;
+            }
+            // Send Dolby support handshake (0x0076) on connect for Dolby-capable models.
+            if s.is_config_verified(config_id::DOLBY_AUDIO_SPATIAL_MODE) {
+                read_and_emit(
+                    &mut s,
+                    generation,
+                    config_id::DOLBY_AUDIO_IS_SUPPORTED,
+                    on_msg,
+                )
+                .await;
+                if s.is_config_verified(config_id::DOLBY_AUDIO_IS_SUPPORTED) {
+                    let _ = s
+                        .write_verified_config(config_id::DOLBY_AUDIO_IS_SUPPORTED, vec![0x01])
+                        .await;
+                    read_and_emit(
+                        &mut s,
+                        generation,
+                        config_id::DOLBY_AUDIO_SPATIAL_MODE,
+                        on_msg,
+                    )
+                    .await;
+                }
             }
             on_msg(AppMessage::InitialProbeCompleted { generation });
             drain_session_events(generation, &mut ctx.evt_rx, on_msg);
@@ -496,25 +616,375 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 read_and_emit(s, r#gen, config_id, on_msg).await;
             }
         }
-        WorkerCommand::SetCommuteMode(mode) => {
+        WorkerCommand::SetNotificationVolume(vol) => {
             if let Some(s) = ctx.session.as_mut() {
                 if let Err(err) = s
-                    .write_verified_config(config_id::COMMUTING_IMMERSE, vec![mode as u8])
+                    .write_verified_config(config_id::NOTIFICATION_VOLUME, vec![vol])
                     .await
                 {
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
+                        message: format!("Couldn't update Notification sound volume ({err})"),
+                    });
+                }
+                read_and_emit(s, r#gen, config_id::NOTIFICATION_VOLUME, on_msg).await;
+            }
+        }
+        WorkerCommand::SetCommuteMode(_)
+        | WorkerCommand::SetEqPreset(_)
+        | WorkerCommand::PreviewCustomEq(_)
+        | WorkerCommand::SaveCustomEq(_)
+        | WorkerCommand::ResetCustomEq
+        | WorkerCommand::SetSpatial { .. }
+        | WorkerCommand::SetVirtualSurround(_)
+        | WorkerCommand::SetSpatialAudioMode(_)
+        | WorkerCommand::SetScene(_) => {
+            if let Some(s) = ctx.session.as_mut() {
+                handle_audio_command(cmd, s, r#gen, on_msg).await;
+            }
+        }
+        WorkerCommand::Shutdown => {}
+    }
+}
+
+async fn handle_preview_eq<F: Fn(AppMessage)>(
+    bands: Vec<EqBand>,
+    ctx: &mut WorkerCtx,
+    on_msg: &F,
+) -> bool {
+    let Some(s) = ctx.session.as_mut() else {
+        return false;
+    };
+    let generation = ctx.generation;
+    match encode_preview_custom_eq_value(&bands) {
+        Ok(payload) => {
+            if let Err(err) = s.write_verified_config(config_id::CUSTOM_EQ, payload).await {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: format_write_error(
+                        "update custom EQ",
+                        "put in both earphones and try again",
+                        &err,
+                    ),
+                });
+                read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+                return false;
+            }
+            true
+        }
+        Err(err) => {
+            on_msg(AppMessage::ErrorOccurred {
+                generation,
+                message: err.to_string(),
+            });
+            read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_audio_command<F: Fn(AppMessage)>(
+    cmd: WorkerCommand,
+    s: &mut BudsSession,
+    generation: u64,
+    on_msg: &F,
+) {
+    match cmd {
+        WorkerCommand::SetCommuteMode(mode) => {
+            if let Err(err) = s
+                .write_verified_config(config_id::COMMUTING_IMMERSE, vec![mode as u8])
+                .await
+            {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: format_write_error(
+                        "switch commute mode",
+                        "put in both earphones and try again",
+                        &err,
+                    ),
+                });
+            }
+            read_and_emit(s, generation, config_id::COMMUTING_IMMERSE, on_msg).await;
+            read_and_emit(s, generation, config_id::NOISE_LEVEL, on_msg).await;
+        }
+        WorkerCommand::SetEqPreset(preset) => apply_eq_preset(s, generation, preset, on_msg).await,
+        WorkerCommand::SaveCustomEq(bands) => match encode_set_custom_eq_value(&bands) {
+            Ok(payload) => {
+                if let Err(err) = s.write_verified_config(config_id::CUSTOM_EQ, payload).await {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation,
                         message: format_write_error(
-                            "switch commute mode",
+                            "save custom EQ",
                             "put in both earphones and try again",
                             &err,
                         ),
                     });
                 }
-                read_and_emit(s, r#gen, config_id::COMMUTING_IMMERSE, on_msg).await;
-                read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+                read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+                read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
+            }
+            Err(err) => {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: err.to_string(),
+                });
+                read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+            }
+        },
+        WorkerCommand::ResetCustomEq => {
+            if let Err(err) = s
+                .write_verified_config(config_id::CUSTOM_EQ, RESET_CUSTOM_EQ_VALUE.to_vec())
+                .await
+            {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: format_write_error(
+                        "reset custom EQ",
+                        "put in both earphones and try again",
+                        &err,
+                    ),
+                });
+            }
+            read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+            read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
+        }
+        WorkerCommand::SetSpatial { config, scene } => {
+            apply_spatial_config(s, generation, config, scene, on_msg).await;
+        }
+        WorkerCommand::SetVirtualSurround(enabled) => {
+            if let Err(err) = s
+                .write_verified_config(config_id::VIRTUAL_SURROUND, vec![u8::from(enabled)])
+                .await
+            {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: format_write_error(
+                        "update Immersive sound",
+                        "turn off LDAC on your active audio source",
+                        &err,
+                    ),
+                });
+            }
+            read_and_emit(s, generation, config_id::VIRTUAL_SURROUND, on_msg).await;
+        }
+        WorkerCommand::SetSpatialAudioMode(mode) => {
+            if let Err(err) = s
+                .write_verified_config(config_id::DOLBY_AUDIO_SPATIAL_MODE, vec![mode as u8])
+                .await
+            {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: format!("Couldn't switch Audio mode ({err})"),
+                });
+            }
+            read_and_emit(s, generation, config_id::DOLBY_AUDIO_SPATIAL_MODE, on_msg).await;
+            if s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
+                read_and_emit(s, generation, config_id::SPATIAL_AUDIO_CONFIG, on_msg).await;
+            }
+            if s.is_config_verified(config_id::SCENE_RENDERING) {
+                read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
             }
         }
-        WorkerCommand::Shutdown => {}
+        WorkerCommand::SetScene(scene) => {
+            if let Err(err) = s
+                .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(scene))
+                .await
+            {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: format_write_error(
+                        "update Scene rendering",
+                        "turn on Spatial audio first",
+                        &err,
+                    ),
+                });
+            }
+            read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_spatial_config<F: Fn(AppMessage)>(
+    s: &mut BudsSession,
+    generation: u64,
+    cfg: SpatialConfig,
+    desired_scene: SpatialSceneSync,
+    on_msg: &F,
+) {
+    // Refresh 0x004A (BLUETOOTH_INFO) before enabling Dimensional audio to catch 96 kHz blocks.
+    if cfg.spatial_enabled()
+        && s.is_config_verified(config_id::BLUETOOTH_INFO)
+        && let Ok(tlvs) = s.read_configs(&[config_id::BLUETOOTH_INFO]).await
+    {
+        let mut blocked = false;
+        for tlv in tlvs {
+            if tlv.config_id == config_id::BLUETOOTH_INFO
+                && parse_bluetooth_info_96k_blocked(&tlv.value)
+            {
+                blocked = true;
+            }
+            on_msg(AppMessage::ConfigUpdated {
+                generation,
+                config_id: tlv.config_id,
+                value: tlv.value,
+            });
+        }
+        if blocked {
+            let read_id = if s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
+                config_id::SPATIAL_AUDIO_CONFIG
+            } else {
+                config_id::SPATIAL_AUDIO
+            };
+            read_and_emit(s, generation, read_id, on_msg).await;
+            on_msg(AppMessage::ErrorOccurred {
+                generation,
+                message: "Dimensional audio isn't supported by this encoding format".to_string(),
+            });
+            return;
+        }
+    }
+
+    let write_res = s
+        .write_verified_config(config_id::SPATIAL_AUDIO, vec![cfg.raw])
+        .await;
+
+    // Read back whichever spatial config ID the earbuds expose (0x001E or 0x001D) so the UI
+    // reflects the true state and detects silent firmware rejections (e.g., 96 kHz LDAC).
+    let read_ids: &[u16] = if s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
+        &[config_id::SPATIAL_AUDIO_CONFIG, config_id::SPATIAL_AUDIO]
+    } else {
+        &[config_id::SPATIAL_AUDIO, config_id::SPATIAL_AUDIO_CONFIG]
+    };
+    let mut actual_spatial: Option<SpatialConfig> = None;
+    for &read_id in read_ids {
+        if let Ok(tlvs) = s.read_configs(&[read_id]).await {
+            for tlv in tlvs {
+                if (tlv.config_id == config_id::SPATIAL_AUDIO_CONFIG
+                    || tlv.config_id == config_id::SPATIAL_AUDIO)
+                    && !tlv.value.is_empty()
+                {
+                    actual_spatial = Some(SpatialConfig::from_raw(tlv.value[0]));
+                }
+                on_msg(AppMessage::ConfigUpdated {
+                    generation,
+                    config_id: tlv.config_id,
+                    value: tlv.value,
+                });
+            }
+        }
+        if actual_spatial.is_some() {
+            break;
+        }
+    }
+
+    // Keep 0x0036 (Scene rendering) in sync with Spatial audio: on multi-scene buds like
+    // Redmi Buds 8 Pro (P76), 0x1D alone with 0x36=[00] can leave spatial DSP inactive.
+    if write_res.is_ok() && s.is_config_verified(config_id::SCENE_RENDERING) {
+        let target = match desired_scene {
+            SpatialSceneSync::Activate(scene)
+                if actual_spatial.is_none_or(SpatialConfig::spatial_enabled) =>
+            {
+                Some(Some(scene))
+            }
+            SpatialSceneSync::Unchanged | SpatialSceneSync::Activate(_) => None,
+            SpatialSceneSync::Clear => Some(None),
+        };
+        if let Some(scene_val) = target {
+            let _ = s
+                .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(scene_val))
+                .await;
+        }
+    }
+    if s.is_config_verified(config_id::SCENE_RENDERING) {
+        read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
+    }
+
+    if let Err(err) = write_res {
+        // `0xF2` error carries `customizedCode` in `response_params()`, where `params[2] == 2`
+        // indicates 96 kHz / LDAC encoding rejection and `params[2] == 1` indicates a generic failure.
+        let message = match &err {
+            TransportError::RcspStatus { params, .. } if params.get(2) == Some(&2) => {
+                "Dimensional audio isn't supported by this encoding format".to_string()
+            }
+            TransportError::RcspStatus { params, .. } if params.get(2) == Some(&1) => {
+                "Couldn't apply setting".to_string()
+            }
+            TransportError::RcspStatus { .. } if cfg.spatial_enabled() => format_write_error(
+                "enable Dimensional audio",
+                "switch LDAC to 48 kHz (or off) and make sure earphones aren't in a call",
+                &err,
+            ),
+            TransportError::RcspStatus { .. } if cfg.virtual_surround_enabled() => {
+                format_write_error(
+                    "enable Immersive sound",
+                    "turn off LDAC on your active audio source",
+                    &err,
+                )
+            }
+            _ => format_write_error(
+                "update Dimensional audio",
+                "check that earphones are worn and not in a call",
+                &err,
+            ),
+        };
+        on_msg(AppMessage::ErrorOccurred {
+            generation,
+            message,
+        });
+    } else if let Some(actual) = actual_spatial {
+        if cfg.spatial_enabled() && !actual.spatial_enabled() {
+            on_msg(AppMessage::ErrorOccurred {
+                generation,
+                message: "Dimensional audio isn't supported by this encoding format".to_string(),
+            });
+        } else if cfg.virtual_surround_enabled() && !actual.virtual_surround_enabled() {
+            on_msg(AppMessage::ErrorOccurred {
+                generation,
+                message: "Immersive sound doesn't work while LDAC is active.".to_string(),
+            });
+        }
+    }
+}
+
+async fn apply_eq_preset<F: Fn(AppMessage)>(
+    s: &mut BudsSession,
+    generation: u64,
+    preset: EqPreset,
+    on_msg: &F,
+) {
+    let write_res =
+        if preset == EqPreset::Personalized && s.is_config_verified(config_id::CUSTOM_EQ) {
+            let res = s
+                .write_verified_config(
+                    config_id::CUSTOM_EQ,
+                    encode_select_custom_eq_mode(preset as u8),
+                )
+                .await;
+            if res.is_err() {
+                s.write_verified_config(config_id::EQ_PRESET, vec![preset as u8])
+                    .await
+            } else {
+                Ok(())
+            }
+        } else {
+            s.write_verified_config(config_id::EQ_PRESET, vec![preset as u8])
+                .await
+        };
+    if let Err(err) = write_res {
+        on_msg(AppMessage::ErrorOccurred {
+            generation,
+            message: format_write_error(
+                "switch sound profile",
+                "put in both earphones and try again",
+                &err,
+            ),
+        });
+    }
+    read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
+    if preset == EqPreset::Personalized && s.is_config_verified(config_id::CUSTOM_EQ) {
+        read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
     }
 }
