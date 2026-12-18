@@ -7,12 +7,14 @@
 
 pub mod ble_adv;
 pub mod ble_gatt;
+pub mod session;
 pub mod spp_rfcomm;
 #[cfg(windows)]
 pub(crate) mod winrt_async;
 
 use buds_protocol::ProtocolError;
 use buds_protocol::advert::FastConnectAdvert;
+use buds_protocol::models::{BatterySnapshot, NoiseMode, TargetInfo};
 use thiserror::Error;
 
 /// Active transport kind for a control session.
@@ -157,6 +159,21 @@ pub struct AdvertEvent {
     pub ble_address: u64,
     pub rssi_dbm: i16,
     pub advert: FastConnectAdvert,
+}
+
+/// High-level events pushed from [`session::BudsSession`] to the `WinUI` 3 layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    Connected {
+        transport: TransportKind,
+        info: TargetInfo,
+    },
+    BatteryUpdated(BatterySnapshot),
+    NoiseModeUpdated(NoiseMode),
+    ConfigNotified {
+        config_id: u16,
+        value: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Error)]
