@@ -1,7 +1,7 @@
 //! Dedicated About earphones detail page.
 //!
 //! Displays 4 device information rows in order:
-//! 1. Model (device model name)
+//! 1. Model (sales model number from Xiaomi cloud catalog, e.g. `M2549E1`)
 //! 2. MAC address
 //! 3. Firmware version
 //! 4. Serial No.

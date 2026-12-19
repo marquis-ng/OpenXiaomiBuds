@@ -131,9 +131,19 @@ fn render_side_panel(
             let Some(entry) = state.gestures.iter().find(|e| e.gesture == gesture) else {
                 continue;
             };
+            let cloud_allowed = state
+                .cloud_device
+                .as_ref()
+                .and_then(|d| d.gesture_allowed_actions(gesture));
             gesture_rows.push(group_row(
                 format!("gesture-row-{}-{side_key}", gesture as u8),
-                gesture_row(*entry, side, allow_low_latency, None, ctx),
+                gesture_row(
+                    *entry,
+                    side,
+                    allow_low_latency,
+                    cloud_allowed.as_deref(),
+                    ctx,
+                ),
             ));
         }
 

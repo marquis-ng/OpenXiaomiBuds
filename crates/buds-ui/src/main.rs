@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod bridge;
 #[cfg(windows)]
+mod cloud;
+#[cfg(windows)]
 mod state;
 #[cfg(windows)]
 mod views;

@@ -7,9 +7,7 @@
 //! - Adaptive audio: Adaptive sound (`0x29`), Adaptive volume (`0x48`), Enhanced sound (`0x59`)
 
 use buds_protocol::commands::config_id;
-use buds_protocol::models::{
-    EqBand, EqPreset, MAINSTREAM_EQ_PRESETS, NotificationVolume, SoundScene, SpatialAudioMode,
-};
+use buds_protocol::models::{EqBand, EqPreset, NotificationVolume, SoundScene, SpatialAudioMode};
 use windows_reactor::{
     Button, ButtonStyle, ComboBox, FontWeight, Grid, GridLength, HorizontalAlignment, KeyedView,
     Orientation, ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility, Slider,
@@ -35,7 +33,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     if state.can_write_config(config_id::EQ_PRESET) {
         rows.push(keyed("audio-eq-hdr", section_header("Equalizer", true)));
 
-        let mut preset_vec = MAINSTREAM_EQ_PRESETS.to_vec();
+        let mut preset_vec = state.eq_presets();
         let active_preset = if state.eq_preset == EqPreset::BalancedAlt
             && !preset_vec.contains(&EqPreset::BalancedAlt)
             && preset_vec.contains(&EqPreset::Balanced)
@@ -215,13 +213,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             SoundScene::Game => "Game",
             SoundScene::Audiobook => "Audiobooks",
         };
-        let mut scenes = vec![
-            SoundScene::Standard,
-            SoundScene::Music,
-            SoundScene::Video,
-            SoundScene::Game,
-            SoundScene::Audiobook,
-        ];
+        let mut scenes = state.supported_scenes();
         if let Some(active) = state.scene
             && !scenes.contains(&active)
         {

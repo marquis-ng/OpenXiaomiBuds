@@ -11,14 +11,14 @@
 use buds_protocol::models::BatteryCell;
 use windows_reactor::{
     Border, Brush, Button, ButtonStyle, Color, CornerRadius, Flyout, FlyoutExt, FlyoutPlacement,
-    FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, KeyedView, Orientation,
-    ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility, StackPanel,
-    TextAlignment, TextBlock, TextTrimming, TextWrapping, ThemeBrush, Thickness, VerticalAlignment,
-    View, ViewContext, keyed,
+    FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, Image, KeyedView, Orientation,
+    ProgressRing, ScrollView, ScrollingContentOrientation, ScrollingScrollBarVisibility,
+    StackPanel, Stretch, TextAlignment, TextBlock, TextTrimming, TextWrapping, ThemeBrush,
+    Thickness, VerticalAlignment, View, ViewContext, keyed,
 };
 
 use super::{BudsDashboard, accent_pill_indicator, glyphs};
-use crate::state::{ActiveTab, AppMessage, AppState};
+use crate::state::{ActiveTab, AppMessage, AppState, DeviceImageState};
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> View {
@@ -41,15 +41,31 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
         );
     top_items.push(keyed("sidebar-devices-btn", devices_btn));
 
-    // Fixed-height 112px artwork slot so switching between states
+    // Fixed-height 112px artwork slot so switching between Loading -> Loaded -> Unavailable
     // never causes vertical or horizontal layout shift.
-    let artwork_inner: View = FontIcon::new()
-        .glyph(glyphs::EARBUDS)
-        .font_size(32.0)
-        .opacity(0.32)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into();
+    let artwork_inner: View = match &state.device_image {
+        DeviceImageState::Loaded(img) => Image::new()
+            .source_data(img.clone())
+            .stretch(Stretch::Uniform)
+            .height(112.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into(),
+        DeviceImageState::Loading => ProgressRing::new()
+            .is_active(true)
+            .width(24.0)
+            .height(24.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into(),
+        DeviceImageState::Unavailable => FontIcon::new()
+            .glyph(glyphs::EARBUDS)
+            .font_size(32.0)
+            .opacity(0.32)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into(),
+    };
     let artwork = Border::new()
         .height(112.0)
         .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))

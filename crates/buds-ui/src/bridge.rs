@@ -1,9 +1,11 @@
-//! Background Tokio MTA runtime bridge between `buds-transport`
+//! Background Tokio MTA runtime bridge between `buds-transport`, Xiaomi cloud catalog,
 //! and the `WinUI` 3 STA UI thread.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use buds_protocol::catalog::ProductCatalog;
 
 use buds_protocol::commands::{
     RESET_CUSTOM_EQ_VALUE, config_id, encode_preview_custom_eq_value, encode_scene_value,
@@ -20,6 +22,7 @@ use buds_transport::session::BudsSession;
 use buds_transport::{PairedDevice, SessionEvent, TransportError};
 use tokio::sync::mpsc;
 
+use crate::cloud;
 use crate::state::AppMessage;
 
 const NOISE_SLIDER_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -35,9 +38,13 @@ pub enum SpatialSceneSync {
     Clear,
 }
 
-/// Commands sent from the `WinUI` 3 UI thread to the background Bluetooth runtime.
+/// Commands sent from the `WinUI` 3 UI thread to the background Bluetooth/cloud runtime.
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
+    SyncCatalog,
+    FetchDeviceImage {
+        url: String,
+    },
     RefreshDevices,
     Connect {
         device: PairedDevice,
@@ -121,6 +128,8 @@ impl BluetoothBridge {
                                 while let Some(adv) = adv_rx.recv().await {
                                     on_adv_bg(AppMessage::PassiveAdvertSeen {
                                         ble_address: adv.ble_address,
+                                        vendor_id: adv.advert.vendor_id,
+                                        product_id: adv.advert.product_id,
                                         battery: adv.advert.battery,
                                     });
                                 }
@@ -226,6 +235,7 @@ struct WorkerCtx {
     session: Option<BudsSession>,
     generation: u64,
     latest_connect_gen: Arc<AtomicU64>,
+    catalog: Arc<RwLock<Option<ProductCatalog>>>,
     active_find_target: Option<FindTarget>,
     evt_tx: mpsc::UnboundedSender<SessionEvent>,
     evt_rx: mpsc::UnboundedReceiver<SessionEvent>,
@@ -244,6 +254,7 @@ async fn run_worker_loop<F>(
         session: None,
         generation: 0,
         latest_connect_gen,
+        catalog: Arc::new(RwLock::new(cloud::load_cached_catalog())),
         active_find_target: None,
         evt_tx,
         evt_rx,
@@ -279,6 +290,69 @@ async fn run_worker_loop<F>(
                             s.close_quiet().await;
                         }
                         break;
+                    }
+                    WorkerCommand::SyncCatalog => {
+                        let on_msg_bg = std::sync::Arc::clone(&on_msg);
+                        let catalog_store = Arc::clone(&ctx.catalog);
+                        tokio::spawn(async move {
+                            let cached = tokio::task::spawn_blocking(cloud::load_cached_catalog)
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some(ref cat) = cached {
+                                if let Ok(mut guard) = catalog_store.write() {
+                                    *guard = Some(cat.clone());
+                                }
+                                on_msg_bg(AppMessage::CatalogLoaded {
+                                    catalog: cat.clone(),
+                                    is_final: false,
+                                });
+                            }
+                            let seed = cached.unwrap_or_else(ProductCatalog::default);
+                            match tokio::task::spawn_blocking(move || cloud::sync_catalog(&seed)).await {
+                                Ok(Ok(updated)) => {
+                                    if let Ok(mut guard) = catalog_store.write() {
+                                        *guard = Some(updated.clone());
+                                    }
+                                    on_msg_bg(AppMessage::CatalogLoaded {
+                                        catalog: updated,
+                                        is_final: true,
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(%err, "cloud catalog sync skipped");
+                                    on_msg_bg(AppMessage::CatalogSyncFailed);
+                                }
+                                Err(err) => {
+                                    tracing::debug!(%err, "cloud catalog sync task failed");
+                                    on_msg_bg(AppMessage::CatalogSyncFailed);
+                                }
+                            }
+                        });
+                    }
+                    WorkerCommand::FetchDeviceImage { url } => {
+                        let on_msg_bg = std::sync::Arc::clone(&on_msg);
+                        tokio::spawn(async move {
+                            let url_for_fetch = url.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                cloud::fetch_or_load_image(&url_for_fetch)
+                            })
+                            .await
+                            {
+                                Ok(Ok(bytes)) => on_msg_bg(AppMessage::DeviceImageLoaded {
+                                    url,
+                                    bytes,
+                                }),
+                                Ok(Err(err)) => {
+                                    tracing::debug!(%err, "device image fetch skipped");
+                                    on_msg_bg(AppMessage::DeviceImageFailed { url });
+                                }
+                                Err(err) => {
+                                    tracing::debug!(%err, "device image task failed");
+                                    on_msg_bg(AppMessage::DeviceImageFailed { url });
+                                }
+                            }
+                        });
                     }
                     WorkerCommand::SetNoiseLevel { mode, level } => {
                         pending_noise.schedule((mode, level));
@@ -483,7 +557,7 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
         drain_session_events(prev_gen, &mut ctx.evt_rx, on_msg);
     }
     match BudsSession::connect_device(device, ctx.evt_tx.clone()).await {
-        Ok((mut s, _info)) => {
+        Ok((mut s, info)) => {
             if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
                 s.close_quiet().await;
                 return;
@@ -497,6 +571,16 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             {
                 let _ = s.sync_device_time(unix_secs).await;
             }
+
+            let cloud_device = ctx.catalog.read().ok().and_then(|guard| {
+                guard.as_ref().and_then(|cat| {
+                    info.vid
+                        .zip(info.pid)
+                        .and_then(|(v, p)| cat.find_by_vid_pid(v, p))
+                        .or_else(|| cat.find_by_name(&device.name))
+                        .cloned()
+                })
+            });
 
             let probe_ids = [
                 config_id::NOISE_LEVEL,
@@ -533,13 +617,28 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                     s.close_quiet().await;
                     return;
                 }
+                if cloud_device.as_ref().and_then(|d| d.allows_config(id)) == Some(false) {
+                    continue;
+                }
                 read_and_emit(&mut s, generation, id, on_msg).await;
             }
-            if !s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
+            if !s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG)
+                && cloud_device
+                    .as_ref()
+                    .and_then(|d| d.allows_config(config_id::SPATIAL_AUDIO))
+                    != Some(false)
+            {
                 read_and_emit(&mut s, generation, config_id::SPATIAL_AUDIO, on_msg).await;
             }
-            // Send Dolby support handshake (0x0076) on connect for Dolby-capable models.
-            if s.is_config_verified(config_id::DOLBY_AUDIO_SPATIAL_MODE) {
+            // Send Dolby support handshake (0x0076) on connect for Dolby-capable models
+            // (cloud func_id 2020, or live RCSP verification of 0x0068 when offline).
+            let dolby_allowed = cloud_device
+                .as_ref()
+                .and_then(|d| d.allows_config(config_id::DOLBY_AUDIO_IS_SUPPORTED));
+            if dolby_allowed == Some(true)
+                || (dolby_allowed.is_none()
+                    && s.is_config_verified(config_id::DOLBY_AUDIO_SPATIAL_MODE))
+            {
                 read_and_emit(
                     &mut s,
                     generation,
@@ -622,7 +721,8 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
     let r#gen = ctx.generation;
     match cmd {
         WorkerCommand::RefreshDevices => {
-            match tokio::task::spawn_blocking(|| list_paired_devices(&[])).await {
+            let known_ids: Vec<String> = crate::cloud::load_device_cache().into_keys().collect();
+            match tokio::task::spawn_blocking(move || list_paired_devices(&known_ids)).await {
                 Ok(Ok(list)) => on_msg(AppMessage::DevicesLoaded(list)),
                 Ok(Err(err)) => on_msg(AppMessage::RefreshDevicesFailed(err.to_string())),
                 Err(err) => on_msg(AppMessage::RefreshDevicesFailed(err.to_string())),
@@ -741,7 +841,9 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 });
             }
         }
-        WorkerCommand::Shutdown => {}
+        WorkerCommand::SyncCatalog
+        | WorkerCommand::FetchDeviceImage { .. }
+        | WorkerCommand::Shutdown => {}
     }
 }
 

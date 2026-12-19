@@ -6,9 +6,7 @@
 //! - Immersive commute (`0x67`) remains accessible regardless of current noise mode
 
 use buds_protocol::commands::config_id;
-use buds_protocol::models::{
-    AncDepthControl, CommuteMode, NoiseMode, standard_transparency_levels,
-};
+use buds_protocol::models::{AncDepthControl, CommuteMode, NoiseMode};
 use windows_reactor::{
     Button, ButtonStyle, FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, KeyedView,
     Orientation, Slider, StackPanel, TextBlock, VerticalAlignment, View, ViewContext, keyed,
@@ -103,9 +101,10 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             ));
         }
 
-        if state.can_write_config(config_id::NOISE_LEVEL) {
+        if state.can_write_config(config_id::NOISE_LEVEL)
+            && let Some(anc_depth) = state.anc_depth_control()
+        {
             let manual_enabled = !state.smart_denoise && !state.auto_noise;
-            let anc_depth = AncDepthControl::standard_3_level();
             let depth_key = match &anc_depth {
                 AncDepthControl::Slider(_) => "anc-depth-slider",
                 AncDepthControl::Discrete(_) => "anc-depth-discrete",
@@ -132,7 +131,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     } else if state.noise_mode == NoiseMode::Transparency
         && state.can_write_config(config_id::NOISE_LEVEL)
     {
-        let mut trans_levels = standard_transparency_levels();
+        let mut trans_levels = state.transparency_levels();
         // Preserve visibility if firmware reports transparency level 3 ("Enhance voice+").
         if state.transparency_level == 3 && !trans_levels.iter().any(|(w, _)| *w == 3) {
             trans_levels.push((3, "Enhance voice+".to_string()));

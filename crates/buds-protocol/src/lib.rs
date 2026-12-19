@@ -6,11 +6,13 @@
 //! - [`frame`]: RCSP (`FE DC BA | flags | opcode | len | payload | EF`) framing and stream reassembly.
 //! - [`tlv`]: Distinct Device-Config (2-byte type), Target-Info (1-byte type), and Run-Info TLV codecs.
 //! - [`advert`]: Passive BLE `0xFD2D` Fast Connect service-data parser.
+//! - [`catalog`]: Xiaomi cloud product catalog (`product/get_product_list`) schema and capability overlay.
 //! - [`models`]: Domain models for battery, noise control, EQ, spatial audio, gestures, and device info.
 //! - [`commands`]: In-scope read/write command builders, parsers, and hard write-safety allowlist.
 
 pub mod advert;
 pub mod auth;
+pub mod catalog;
 pub mod cipher;
 pub mod commands;
 pub mod frame;

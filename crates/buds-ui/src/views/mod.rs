@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::bridge::{BluetoothBridge, SpatialSceneSync, WorkerCommand};
 use crate::state::{
     ActiveTab, AppMessage, AppState, BannerSeverity, ConfirmDialog, ConnectionStatus,
-    SavedWindowPlacement, app_data_dir, save_last_device_id, save_ui_prefs,
+    DeviceImageState, SavedWindowPlacement, app_data_dir, save_last_device_id, save_ui_prefs,
 };
 use buds_protocol::commands::{
     DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, MAX_DEVICE_NAME_BYTES, config_id,
@@ -586,6 +586,25 @@ impl BudsDashboard {
         self.state.clear_banner();
     }
 
+    fn sync_cloud_device_and_image(&mut self) {
+        if let Some(url) = self.state.restore_cached_visual_for_selected() {
+            self.send_worker(WorkerCommand::FetchDeviceImage { url });
+        }
+        if let Some(url) = self.state.refresh_cloud_device() {
+            self.send_worker(WorkerCommand::FetchDeviceImage { url });
+        }
+        if (self.state.device_name.trim().is_empty() || self.state.device_name == "Xiaomi Earbuds")
+            && let Some(name) = self
+                .state
+                .cloud_device
+                .as_ref()
+                .map(|d| d.name.trim())
+                .filter(|n| !n.is_empty())
+        {
+            self.state.device_name = name.to_string();
+        }
+    }
+
     fn connect_device(&mut self, dev: PairedDevice) {
         let same_device = self.state.selected_device_id.as_deref() == Some(dev.id.as_str());
         self.state.session_generation = self.state.session_generation.wrapping_add(1);
@@ -597,6 +616,14 @@ impl BudsDashboard {
         // then let GET/SET 0x0008 (DEVICE_NAME) update it once connected.
         if !dev.name.trim().is_empty() {
             self.state.device_name.clone_from(&dev.name);
+        } else if let Some(name) = self
+            .state
+            .device_visual_cache
+            .get(&dev.id)
+            .map(|c| c.device_name.as_str())
+            .filter(|n| !n.trim().is_empty())
+        {
+            self.state.device_name = name.to_string();
         }
         self.state.selected_device_id = Some(dev.id.clone());
         self.state.persisted_device_id = Some(dev.id.clone());
@@ -606,6 +633,7 @@ impl BudsDashboard {
         self.last_noise_drag = None;
         self.last_eq_drag = None;
         self.last_notif_vol_drag = None;
+        self.sync_cloud_device_and_image();
         self.send_worker(WorkerCommand::Connect {
             device: dev,
             generation,
@@ -1254,8 +1282,11 @@ impl BudsDashboard {
                 self.state.device_name = name;
             } else {
                 self.state.device_name = "Xiaomi Earbuds".to_string();
+                self.state.device_image = DeviceImageState::Unavailable;
             }
         }
+        // Always couple earbud artwork to the selected device name, even before/without connection.
+        self.sync_cloud_device_and_image();
 
         if let Some(mac) = self.pending_os_connect_mac.take()
             && !self.state.is_connected()
@@ -1274,18 +1305,20 @@ impl BudsDashboard {
             return;
         }
 
-        if !self.state.auto_connect_attempted
-            && self.state.show_retry_controls()
-            && let Some(target) = self
+        if !self.state.auto_connect_attempted && self.state.show_retry_controls() {
+            if let Some(target) = self
                 .state
                 .selected_device_id
                 .as_deref()
                 .and_then(|id| self.state.paired_devices.iter().find(|d| d.id == id))
                 .cloned()
-        {
-            self.state.auto_connect_attempted = true;
-            self.last_auto_connect_at = Some(Instant::now());
-            self.connect_device(target);
+            {
+                self.state.auto_connect_attempted = true;
+                self.last_auto_connect_at = Some(Instant::now());
+                self.connect_device(target);
+            } else if matches!(self.state.device_image, DeviceImageState::Loading) {
+                self.state.device_image = DeviceImageState::Unavailable;
+            }
         }
     }
 
@@ -1293,6 +1326,31 @@ impl BudsDashboard {
     fn handle_worker_event(&mut self, msg: AppMessage, ctx: &ComponentContext<Self>) {
         let current_gen = self.state.session_generation;
         match msg {
+            AppMessage::CatalogLoaded { catalog, is_final } => {
+                self.state.cloud_catalog = Some(catalog);
+                if is_final {
+                    self.state.catalog_sync_done = true;
+                }
+                self.sync_cloud_device_and_image();
+            }
+            AppMessage::CatalogSyncFailed => {
+                self.state.catalog_sync_done = true;
+                if self.state.device_image_url.is_none()
+                    && matches!(self.state.device_image, DeviceImageState::Loading)
+                {
+                    self.state.device_image = DeviceImageState::Unavailable;
+                }
+            }
+            AppMessage::DeviceImageLoaded { url, bytes }
+                if self.state.device_image_url.as_deref() == Some(url.as_str()) =>
+            {
+                self.state.device_image = DeviceImageState::Loaded(EncodedImage::new(bytes));
+            }
+            AppMessage::DeviceImageFailed { url }
+                if self.state.device_image_url.as_deref() == Some(url.as_str()) =>
+            {
+                self.state.device_image = DeviceImageState::Unavailable;
+            }
             AppMessage::DevicesLoaded(list) => self.on_devices_loaded(list),
             AppMessage::RefreshDevicesFailed(err) => {
                 self.show_banner(
@@ -1333,13 +1391,58 @@ impl BudsDashboard {
             }
             AppMessage::PassiveAdvertSeen {
                 ble_address,
+                vendor_id,
+                product_id,
                 battery,
             } => {
-                if !self.state.is_connected() && self.state.matches_selected_address(ble_address) {
-                    if battery.left.percent.is_some()
-                        || battery.right.percent.is_some()
-                        || battery.case.percent.is_some()
-                    {
+                let matched_device: Option<(String, String)> = self
+                    .state
+                    .paired_devices
+                    .iter()
+                    .find(|d| {
+                        d.ble_address == Some(ble_address) || d.edr_address == Some(ble_address)
+                    })
+                    .map(|d| (d.id.clone(), d.name.clone()))
+                    .or_else(|| {
+                        if self.state.matches_selected_address(ble_address) {
+                            self.state
+                                .selected_device_id
+                                .clone()
+                                .map(|id| (id, self.state.device_name.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        // Many Xiaomi/Redmi buds broadcast `0xFD2D` from a rotating RPA BLE
+                        // address when the case opens; fall back to a unique paired-device
+                        // `(vid, pid)` match from `device_cache.json`.
+                        if vendor_id == 0 || product_id == 0 {
+                            return None;
+                        }
+                        let mut matches = self.state.paired_devices.iter().filter(|d| {
+                            self.state.device_visual_cache.get(&d.id).is_some_and(|c| {
+                                c.vid == Some(vendor_id) && c.pid == Some(product_id)
+                            })
+                        });
+                        let first = matches.next()?;
+                        if matches.next().is_some() {
+                            return None;
+                        }
+                        Some((first.id.clone(), first.name.clone()))
+                    });
+
+                let has_battery = battery.left.percent.is_some()
+                    || battery.right.percent.is_some()
+                    || battery.case.percent.is_some();
+
+                let matches_selected = self.state.matches_selected_address(ble_address)
+                    || matched_device.as_ref().is_some_and(|(id, _)| {
+                        self.state.selected_device_id.as_deref() == Some(id.as_str())
+                    });
+
+                if !self.state.is_connected() && matches_selected {
+                    if has_battery {
                         self.state.battery = battery;
                         self.state.battery_from_advert_only = true;
                     }
@@ -1388,6 +1491,18 @@ impl BudsDashboard {
                 if let (Some(v), Some(p)) = (vid, pid) {
                     self.state.vid_pid = Some((v, p));
                 }
+                self.sync_cloud_device_and_image();
+                if (self.state.device_name.trim().is_empty()
+                    || self.state.device_name == "Xiaomi Earbuds")
+                    && let Some(name) = self
+                        .state
+                        .cloud_device
+                        .as_ref()
+                        .map(|d| d.name.trim())
+                        .filter(|n| !n.is_empty())
+                {
+                    self.state.device_name = name.to_string();
+                }
                 if let Some(bat) = battery {
                     self.state.battery = bat;
                     self.state.battery_from_advert_only = false;
@@ -1431,6 +1546,12 @@ impl BudsDashboard {
                 self.state.status = ConnectionStatus::Disconnected;
                 self.state.pending_dialog = None;
                 self.clear_banner();
+                if self.state.device_image_url.is_none()
+                    && self.state.catalog_sync_done
+                    && matches!(self.state.device_image, DeviceImageState::Loading)
+                {
+                    self.state.device_image = DeviceImageState::Unavailable;
+                }
             }
             AppMessage::SessionDisconnected { generation, reason } if generation == current_gen => {
                 tracing::debug!(%reason, "session disconnected");
@@ -1453,6 +1574,12 @@ impl BudsDashboard {
                 self.state.reset_device_state(true);
                 self.state.battery = BatterySnapshot::default();
                 self.state.battery_from_advert_only = false;
+                if self.state.device_image_url.is_none()
+                    && self.state.catalog_sync_done
+                    && matches!(self.state.device_image, DeviceImageState::Loading)
+                {
+                    self.state.device_image = DeviceImageState::Unavailable;
+                }
             }
             AppMessage::BatteryUpdated {
                 generation,
@@ -1486,6 +1613,14 @@ impl BudsDashboard {
                 ) {
                     self.show_banner(ctx, BannerSeverity::Info, info_notice);
                 }
+                if matches!(
+                    id,
+                    config_id::DEVICE_NAME
+                        | config_id::FIRMWARE_VERSIONS
+                        | config_id::SERIAL_NUMBER
+                ) {
+                    self.state.persist_device_cache();
+                }
                 if id == config_id::WEAR_STATUS
                     && let (Some(target), Some(wear)) =
                         (self.state.find_ringing, self.state.wear_status)
@@ -1517,6 +1652,7 @@ impl BudsDashboard {
                         }
                     }
                 }
+                self.state.persist_device_cache();
             }
             AppMessage::DeviceRenameFailed {
                 generation,
@@ -1559,6 +1695,12 @@ impl BudsDashboard {
                         .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
                     self.last_auto_connect_at = Some(Instant::now());
                     self.state.status = ConnectionStatus::Error(message.clone());
+                    if self.state.device_image_url.is_none()
+                        && self.state.catalog_sync_done
+                        && matches!(self.state.device_image, DeviceImageState::Loading)
+                    {
+                        self.state.device_image = DeviceImageState::Unavailable;
+                    }
                 }
                 self.show_banner(ctx, BannerSeverity::Error, message);
             }
@@ -1576,11 +1718,22 @@ impl Component for BudsDashboard {
         let bridge = BluetoothBridge::spawn(move |msg| {
             let _ = completion.clone().complete(msg);
         });
+        bridge.send(WorkerCommand::SyncCatalog);
         bridge.send(WorkerCommand::RefreshDevices);
 
         let mut state = AppState::default();
-        if let Some(persisted_id) = state.persisted_device_id.clone() {
+        // If we have a cached visual for the last-used device, seed its name and start loading
+        // its artwork immediately so the sidebar never waits on Bluetooth enumeration.
+        if let Some(persisted_id) = state.persisted_device_id.clone()
+            && let Some(cached) = state.device_visual_cache.get(&persisted_id).cloned()
+        {
+            if !cached.device_name.trim().is_empty() {
+                state.device_name = cached.device_name;
+            }
             state.selected_device_id = Some(persisted_id);
+            if let Some(url) = state.restore_cached_visual_for_selected() {
+                bridge.send(WorkerCommand::FetchDeviceImage { url });
+            }
         }
 
         Self {
@@ -1602,7 +1755,11 @@ impl Component for BudsDashboard {
             AppMessage::ClearInitialFocusSink => {
                 self.state.initial_focus_sink_active = false;
             }
-            AppMessage::DevicesLoaded(_)
+            AppMessage::CatalogLoaded { .. }
+            | AppMessage::CatalogSyncFailed
+            | AppMessage::DeviceImageLoaded { .. }
+            | AppMessage::DeviceImageFailed { .. }
+            | AppMessage::DevicesLoaded(_)
             | AppMessage::RefreshDevicesFailed(_)
             | AppMessage::OsDeviceConnectionChanged { .. }
             | AppMessage::PassiveAdvertSeen { .. }

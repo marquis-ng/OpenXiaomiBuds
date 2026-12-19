@@ -1,19 +1,22 @@
 //! Unidirectional state model and typed messages for the `WinUI` 3 desktop companion.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
+use buds_protocol::catalog::{CloudDeviceInfo, ProductCatalog};
 use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FindTarget, FirmwareVersion,
-    GestureEntry, GestureSide, GestureType, NoiseCycleMask, NoiseMode, NotificationVolume,
-    SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode, WearStatus,
+    AncDepthControl, BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FindTarget,
+    FirmwareVersion, GestureEntry, GestureSide, GestureType, MAINSTREAM_EQ_PRESETS, NoiseCycleMask,
+    NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
+    WearStatus, standard_transparency_levels,
 };
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use windows_reactor::EncodedImage;
 
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::cloud::{CachedDeviceVisual, load_device_cache, save_device_cache};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -38,6 +41,15 @@ pub enum ActiveTab {
     Gestures,
     Settings,
     About,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum DeviceImageState {
+    #[default]
+    Loading,
+    #[cfg(windows)]
+    Loaded(EncodedImage),
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +150,12 @@ pub struct AppState {
     pub banner_generation: u64,
     pub vid_pid: Option<(u16, u16)>,
     pub color_type: Option<u8>,
+    pub cloud_catalog: Option<ProductCatalog>,
+    pub catalog_sync_done: bool,
+    pub cloud_device: Option<CloudDeviceInfo>,
+    pub device_visual_cache: HashMap<String, CachedDeviceVisual>,
+    pub device_image_url: Option<String>,
+    pub device_image: DeviceImageState,
     pub firmware_left: Option<FirmwareVersion>,
     pub firmware_right: Option<FirmwareVersion>,
     pub edr_address: Option<[u8; 6]>,
@@ -217,6 +235,12 @@ impl Default for AppState {
             banner_generation: 0,
             vid_pid: None,
             color_type: None,
+            cloud_catalog: None,
+            catalog_sync_done: false,
+            cloud_device: None,
+            device_visual_cache: load_device_cache(),
+            device_image_url: None,
+            device_image: DeviceImageState::Loading,
             firmware_left: None,
             firmware_right: None,
             edr_address: None,
@@ -298,12 +322,15 @@ impl AppState {
 
     /// Resets per-session device settings before populating state for a new connection.
     ///
-    /// When `preserve_visual` is `true` (reconnecting to the same device), device visual identity
-    /// fields stay populated so the sidebar never flickers.
+    /// When `preserve_visual` is `true` (reconnecting to the same device), the cached/loaded
+    /// earbud artwork and cloud identity stay visible so the sidebar never flickers.
     pub fn reset_device_state(&mut self, preserve_visual: bool) {
         if !preserve_visual {
             self.vid_pid = None;
             self.color_type = None;
+            self.cloud_device = None;
+            self.device_image_url = None;
+            self.device_image = DeviceImageState::Loading;
             self.firmware_left = None;
             self.firmware_right = None;
             self.serial_number = None;
@@ -347,6 +374,129 @@ impl AppState {
         self.pending_dialog = None;
     }
 
+    /// Restores cached `(vid, pid)`, `color_type`, and artwork URL for `selected_device_id`
+    /// so the sidebar shows the earbud photo immediately even while disconnected.
+    ///
+    /// Returns a URL that should be loaded from disk/network if it is not already loaded.
+    pub fn restore_cached_visual_for_selected(&mut self) -> Option<String> {
+        let id = self.selected_device_id.as_deref()?;
+        let cached = self.device_visual_cache.get(id)?.clone();
+
+        if self.vid_pid.is_none()
+            && let (Some(v), Some(p)) = (cached.vid, cached.pid)
+        {
+            self.vid_pid = Some((v, p));
+        }
+        if self.color_type.is_none() {
+            self.color_type = cached.color_type;
+        }
+        if self.firmware_left.is_none() {
+            self.firmware_left = cached.firmware_left;
+        }
+        if self.firmware_right.is_none() {
+            self.firmware_right = cached.firmware_right;
+        }
+        if self.serial_number.is_none() {
+            self.serial_number = cached.serial_number;
+        }
+        if let Some(url) = cached.image_url {
+            let already_loaded = self.device_image_url.as_deref() == Some(url.as_str())
+                && !matches!(self.device_image, DeviceImageState::Unavailable);
+            if !already_loaded {
+                self.device_image_url = Some(url.clone());
+                self.device_image = DeviceImageState::Loading;
+                return Some(url);
+            }
+        }
+        None
+    }
+
+    /// Resolves `cloud_device` from `cloud_catalog` (by `(vid, pid)` when known, otherwise by
+    /// paired device name so disconnected earbuds still get their official artwork) and persists
+    /// the resolved visual entry to `device_cache.json`.
+    ///
+    /// Returns a newly resolved product image URL if it should be fetched.
+    pub fn refresh_cloud_device(&mut self) -> Option<String> {
+        let found = self.cloud_catalog.as_ref().and_then(|c| {
+            self.vid_pid
+                .and_then(|(vid, pid)| c.find_by_vid_pid(vid, pid))
+                .or_else(|| {
+                    self.selected_device_id
+                        .is_some()
+                        .then(|| c.find_by_name(&self.device_name))
+                        .flatten()
+                })
+                .cloned()
+        });
+        if found.is_some() {
+            self.cloud_device = found;
+        }
+
+        // Only resolve product artwork when hardware `color_type` is actually known (from
+        // `device_cache.json` or live `GET_TARGET_INFO`), never falling back to `default_color`.
+        let next_url = self.color_type.and_then(|c| {
+            self.cloud_device
+                .as_ref()
+                .and_then(|d| d.icon_url_for_exact_color(c))
+                .map(ToOwned::to_owned)
+        });
+
+        self.persist_visual_cache(next_url.as_deref());
+
+        if let Some(url) = next_url {
+            let needs_fetch = self.device_image_url.as_deref() != Some(url.as_str())
+                || matches!(self.device_image, DeviceImageState::Unavailable);
+            if needs_fetch {
+                self.device_image_url = Some(url.clone());
+                self.device_image = DeviceImageState::Loading;
+                return Some(url);
+            }
+            return None;
+        }
+
+        if self.device_image_url.is_none() && (self.color_type.is_none() || self.catalog_sync_done)
+        {
+            self.device_image = DeviceImageState::Unavailable;
+        }
+        None
+    }
+
+    pub fn persist_device_cache(&mut self) {
+        self.persist_visual_cache(None);
+    }
+
+    fn persist_visual_cache(&mut self, resolved_url: Option<&str>) {
+        let Some(id) = self.selected_device_id.clone() else {
+            return;
+        };
+        if self.color_type.is_none()
+            && self.vid_pid.is_none()
+            && self.firmware_left.is_none()
+            && self.serial_number.is_none()
+            && resolved_url.is_none()
+            && self.device_image_url.is_none()
+        {
+            return;
+        }
+        let image_url = resolved_url
+            .map(ToOwned::to_owned)
+            .or_else(|| self.device_image_url.clone());
+        let entry = CachedDeviceVisual {
+            vid: self.vid_pid.map(|(v, _)| v),
+            pid: self.vid_pid.map(|(_, p)| p),
+            color_type: self.color_type,
+            device_name: self.device_name.clone(),
+            image_url,
+            firmware_left: self.firmware_left,
+            firmware_right: self.firmware_right,
+            serial_number: self.serial_number.clone(),
+        };
+        if self.device_visual_cache.get(&id) != Some(&entry) {
+            self.device_visual_cache.insert(id, entry);
+            save_device_cache(&self.device_visual_cache);
+        }
+    }
+
     pub fn can_write_config(&self, config_id: u16) -> bool {
         let read_id = read_config_id_for(config_id);
         if !self.is_connected()
@@ -356,22 +506,91 @@ impl AppState {
         {
             return false;
         }
-        true
+        self.cloud_device
+            .as_ref()
+            .and_then(|d| d.allows_config(config_id))
+            .unwrap_or(true)
     }
 
     /// Returns `true` when Bluetooth device rename (`SET 0x0008`, write-only) is available.
     pub fn supports_rename(&self) -> bool {
-        self.is_connected()
+        if !self.is_connected() {
+            return false;
+        }
+        self.cloud_device
+            .as_ref()
+            .and_then(|d| d.allows_config(config_id::DEVICE_NAME))
+            .unwrap_or(true)
     }
 
-    /// Whether head tracking is supported (requires `0x001D`).
+    /// ANC depth control resolved from cloud `tws_gear`, falling back to standard 3-level buttons
+    /// when uncataloged, or `None` when the model only exposes a single fixed ANC level.
+    pub fn anc_depth_control(&self) -> Option<AncDepthControl> {
+        match self
+            .cloud_device
+            .as_ref()
+            .and_then(CloudDeviceInfo::anc_depth_control)
+        {
+            Some(opt) => opt,
+            None => Some(AncDepthControl::standard_3_level()),
+        }
+    }
+
+    /// Transparency mode options resolved from cloud `tws_gear` (`1004`/`1005`), falling back to
+    /// standard modes when uncataloged.
+    pub fn transparency_levels(&self) -> Vec<(u8, String)> {
+        self.cloud_device
+            .as_ref()
+            .and_then(CloudDeviceInfo::transparency_levels)
+            .unwrap_or_else(standard_transparency_levels)
+    }
+
+    /// EQ presets resolved from cloud `2016`/`2006` `extra_data` (including firmware-gated
+    /// `ota_sound_effect` overrides), falling back to mainstream presets when uncataloged.
+    pub fn eq_presets(&self) -> Vec<EqPreset> {
+        let fw = self.firmware_left.or(self.firmware_right);
+        self.cloud_device
+            .as_ref()
+            .and_then(|d| d.eq_presets(fw))
+            .unwrap_or_else(|| MAINSTREAM_EQ_PRESETS.to_vec())
+    }
+
+    /// Supported Scene Rendering modes resolved from cloud `2009` `sound_render.scenes`.
+    pub fn supported_scenes(&self) -> Vec<SoundScene> {
+        self.cloud_device
+            .as_ref()
+            .and_then(CloudDeviceInfo::supported_scenes)
+            .unwrap_or_else(|| {
+                vec![
+                    SoundScene::Standard,
+                    SoundScene::Music,
+                    SoundScene::Video,
+                    SoundScene::Game,
+                    SoundScene::Audiobook,
+                ]
+            })
+    }
+
+    /// Whether head tracking is supported (cloud `func_id = 2004` when available, plus `0x001D`).
     pub fn supports_head_tracking(&self) -> bool {
-        self.can_write_config(config_id::SPATIAL_AUDIO)
+        if !self.can_write_config(config_id::SPATIAL_AUDIO) {
+            return false;
+        }
+        self.cloud_device
+            .as_ref()
+            .and_then(CloudDeviceInfo::supports_head_tracking)
+            .unwrap_or(true)
     }
 
-    /// Whether in-ear / wear detection is supported (`0x09` run-info).
+    /// Whether in-ear / wear detection is supported (`0x09` run-info + cloud `func_id = 3002`).
     pub fn supports_wear_detection(&self) -> bool {
-        self.wear_detection_supported
+        if !self.wear_detection_supported {
+            return false;
+        }
+        self.cloud_device
+            .as_ref()
+            .and_then(CloudDeviceInfo::supports_wear_detection)
+            .unwrap_or(true)
     }
 
     pub fn active_noise_level(&self) -> u8 {
@@ -417,12 +636,27 @@ impl AppState {
             })
     }
 
-    /// Connected Bluetooth model display name.
+    /// Official sales model number from Xiaomi's cloud catalog (e.g. `"M2549E1"`).
+    pub fn resolved_sales_model(&self) -> Option<&str> {
+        self.cloud_device
+            .as_ref()
+            .and_then(CloudDeviceInfo::sales_model)
+    }
+
+    /// Marketing model name paired with the hardware sales model (e.g. `"Redmi Buds 8 Pro (M2549E1)"`).
     pub fn resolved_model_display(&self) -> Option<String> {
-        self.is_connected()
-            .then(|| self.device_name.trim())
-            .filter(|name| !name.is_empty())
-            .map(ToOwned::to_owned)
+        let marketing = self
+            .cloud_device
+            .as_ref()
+            .map(|d| d.name.trim())
+            .filter(|n| !n.is_empty());
+        let sales = self.resolved_sales_model();
+        match (marketing, sales) {
+            (Some(name), Some(code)) => Some(format!("{name} ({code})")),
+            (Some(name), None) => Some(name.to_string()),
+            (None, Some(code)) => Some(code.to_string()),
+            (None, None) => None,
+        }
     }
 
     /// Formats the primary Bluetooth MAC address (EDR from `0x09`, falling back to paired device).
@@ -457,7 +691,7 @@ impl AppState {
     }
 }
 
-/// User actions and background Bluetooth events handled on the `WinUI` 3 UI thread.
+/// User actions and background Bluetooth/cloud events handled on the `WinUI` 3 UI thread.
 #[derive(Debug, Clone)]
 pub enum AppMessage {
     NoOp,
@@ -520,6 +754,18 @@ pub enum AppMessage {
     DialogClosed(bool),
 
     // Background worker -> UI events
+    CatalogLoaded {
+        catalog: ProductCatalog,
+        is_final: bool,
+    },
+    CatalogSyncFailed,
+    DeviceImageLoaded {
+        url: String,
+        bytes: Vec<u8>,
+    },
+    DeviceImageFailed {
+        url: String,
+    },
     DevicesLoaded(Vec<PairedDevice>),
     RefreshDevicesFailed(String),
     OsDeviceConnectionChanged {
@@ -529,6 +775,8 @@ pub enum AppMessage {
     },
     PassiveAdvertSeen {
         ble_address: u64,
+        vendor_id: u16,
+        product_id: u16,
         battery: BatterySnapshot,
     },
     SessionConnected {
@@ -588,25 +836,6 @@ pub fn app_data_dir() -> Option<PathBuf> {
         .map(|base| base.join("OpenXiaomiBuds"))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
-    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return;
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-}
-
 fn last_device_path() -> Option<PathBuf> {
     app_data_dir().map(|dir| dir.join("last_device.txt"))
 }
@@ -621,7 +850,7 @@ pub fn save_last_device_id(id: &str) {
     let Some(path) = last_device_path() else {
         return;
     };
-    atomic_write(&path, id.as_bytes());
+    crate::cloud::atomic_write(&path, id.as_bytes());
 }
 
 fn ui_prefs_path() -> Option<PathBuf> {
@@ -643,6 +872,6 @@ pub fn save_ui_prefs(prefs: &UiPrefs) {
         return;
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
-        atomic_write(&path, &bytes);
+        crate::cloud::atomic_write(&path, &bytes);
     }
 }
