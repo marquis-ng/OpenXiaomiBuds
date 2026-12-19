@@ -1,17 +1,17 @@
 //! Settings desktop detail page (`DeviceSetMoreFragment` order).
 
 use buds_protocol::commands::config_id;
-use buds_protocol::models::{FindTarget, VoiceDetectionMode};
+use buds_protocol::models::{FindTarget, FitQuality, VoiceDetectionMode};
 use windows_reactor::{
-    Border, Brush, Button, ButtonStyle, ComboBox, Expander, FontIcon, Grid, GridLength,
-    HorizontalAlignment, KeyedView, Orientation, StackPanel, TextBlock, ThemeBrush, Thickness,
-    VerticalAlignment, View, ViewContext, keyed,
+    Border, Brush, Button, ButtonStyle, Color, ComboBox, Expander, FontIcon, FontWeight, Grid,
+    GridLength, HorizontalAlignment, KeyedView, Orientation, ProgressRing, StackPanel, TextBlock,
+    TextWrapping, ThemeBrush, Thickness, VerticalAlignment, View, ViewContext, keyed,
 };
 
 use super::{
-    BudsDashboard, COMBOBOX_MIN_WIDTH, ICON_COL_WIDTH, TabBody, bool_config_callback,
-    disconnected_empty_state, glyphs, section_header, settings_card, settings_icon_header,
-    settings_icon_row, settings_toggle_row,
+    BudsDashboard, COMBOBOX_MIN_WIDTH, GroupRow, ICON_COL_WIDTH, TabBody, bool_config_callback,
+    disconnected_empty_state, glyphs, group_row, section_header, settings_card,
+    settings_card_group, settings_icon_header, settings_icon_row, settings_toggle_row,
 };
 use crate::state::{AppMessage, AppState};
 
@@ -175,6 +175,97 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     rows.push(keyed("settings-find", find_expander));
 
+    if let Some(fit_kind) = state.fit_test_kind() {
+        let fit_btn_label = if state.fit_testing {
+            "Stop"
+        } else if state.fit_result.is_some() {
+            "Test again"
+        } else {
+            "Start"
+        };
+        let fit_btn = Button::new()
+            .content(fit_btn_label)
+            .min_width(88.0)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(2)
+            .on_click(ctx.message(if state.fit_testing {
+                AppMessage::CancelFitTest
+            } else {
+                AppMessage::StartFitTest
+            }));
+
+        let header = settings_icon_row(
+            glyphs::IN_EAR,
+            fit_kind.title(),
+            fit_kind.description(),
+            true,
+            fit_btn,
+        );
+
+        let mut fit_rows: Vec<GroupRow> = vec![group_row("fit-header", header)];
+        if state.fit_testing {
+            let status_row = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(10.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness::new(ICON_COL_WIDTH + 16.0, 2.0, 0.0, 2.0))
+                .children((
+                    ProgressRing::new()
+                        .is_active(true)
+                        .width(16.0)
+                        .height(16.0)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    TextBlock::new()
+                        .text("Testing fit… Keep both earphones in your ears until the sound finishes.")
+                        .font_size(12.0)
+                        .opacity(0.75)
+                        .text_wrapping(TextWrapping::WrapWholeWords)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ));
+
+            fit_rows.push(group_row("fit-status", status_row));
+        } else if let Some((left, right)) = state.fit_result {
+            let mut body_items: Vec<View> = vec![
+                fit_result_line("Left", left),
+                fit_result_line("Right", right),
+            ];
+            let summary = match (left, right) {
+                (FitQuality::Good, FitQuality::Good) => Some("This fit works great for you!"),
+                (FitQuality::Adjust, FitQuality::Good) => {
+                    Some("Adjust or try a different left ear tip, and test again.")
+                }
+                (FitQuality::Good, FitQuality::Adjust) => {
+                    Some("Adjust or try a different right ear tip, and test again.")
+                }
+                (FitQuality::Adjust, FitQuality::Adjust) => {
+                    Some("Adjust or try a different ear tip, and test again.")
+                }
+                _ => None,
+            };
+            if let Some(note) = summary {
+                body_items.push(
+                    TextBlock::new()
+                        .text(note)
+                        .font_size(12.0)
+                        .text_wrapping(TextWrapping::WrapWholeWords)
+                        .opacity(0.65)
+                        .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+                        .into(),
+                );
+            }
+
+            let results_block = StackPanel::new()
+                .spacing(6.0)
+                .margin(Thickness::new(ICON_COL_WIDTH + 16.0, 2.0, 0.0, 2.0))
+                .children(body_items);
+
+            fit_rows.push(group_row("fit-results", results_block));
+        }
+
+        rows.push(keyed("settings-fit-test", settings_card_group(fit_rows)));
+    }
+
     if state.supports_rename() {
         rows.push(keyed(
             "settings-other-hdr",
@@ -281,4 +372,61 @@ fn find_target_button(
         btn = btn.style(ButtonStyle::Accent);
     }
     keyed(format!("{key_prefix}-{active}"), btn)
+}
+
+fn fit_status_brush(quality: FitQuality) -> Option<Brush> {
+    match quality {
+        // WinUI 3 SystemFillColorSuccessBrush (#6CCB5F dark).
+        FitQuality::Good => Some(Brush::Solid(Color::rgb(0x6C, 0xCB, 0x5F))),
+        // WinUI 3 SystemFillColorCautionBrush (#FCE100 dark).
+        FitQuality::Adjust => Some(Brush::Solid(Color::rgb(0xFC, 0xE1, 0x00))),
+        FitQuality::Unknown => None,
+    }
+}
+
+fn fit_result_line(side: &str, quality: FitQuality) -> View {
+    let (glyph, label) = match quality {
+        FitQuality::Good => ("\u{E73E}", "Good fit"),
+        FitQuality::Adjust => ("\u{E7BA}", "Bad fit"),
+        FitQuality::Unknown => (glyphs::INFO, "Not detected"),
+    };
+
+    let mut icon = FontIcon::new()
+        .glyph(glyph)
+        .font_size(13.0)
+        .vertical_alignment(VerticalAlignment::Center);
+    if let Some(brush) = fit_status_brush(quality) {
+        icon = icon.foreground(brush);
+    } else {
+        icon = icon.opacity(0.65);
+    }
+
+    let mut status_text = TextBlock::new()
+        .text(label)
+        .font_size(13.0)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .vertical_alignment(VerticalAlignment::Center);
+    if quality == FitQuality::Unknown {
+        status_text = status_text.opacity(0.65);
+    }
+
+    let side_and_status = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(4.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((
+            TextBlock::new()
+                .text(format!("{side}:"))
+                .font_size(13.0)
+                .opacity(0.72)
+                .vertical_alignment(VerticalAlignment::Center),
+            status_text,
+        ));
+
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((icon, side_and_status))
+        .into()
 }

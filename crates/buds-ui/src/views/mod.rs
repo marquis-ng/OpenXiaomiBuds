@@ -685,6 +685,12 @@ impl BudsDashboard {
                         self.state.find_ringing = None;
                         self.send_worker(WorkerCommand::SetFindDevice(None));
                     }
+                    if self.state.fit_testing {
+                        self.state.fit_testing = false;
+                        self.state.fit_test_generation =
+                            self.state.fit_test_generation.wrapping_add(1);
+                        self.send_worker(WorkerCommand::CancelFitTest);
+                    }
                     if matches!(self.state.pending_dialog, Some(ConfirmDialog::RenameDevice)) {
                         self.state.pending_dialog = None;
                         self.state.rename_draft.clear();
@@ -918,6 +924,28 @@ impl BudsDashboard {
                     self.clear_banner();
                     self.send_worker(WorkerCommand::SetFindDevice(Some(target)));
                 }
+            }
+            AppMessage::StartFitTest => {
+                let Some(kind) = self.state.fit_test_kind() else {
+                    return;
+                };
+                if self.state.fit_testing {
+                    return;
+                }
+                self.state.fit_test_generation = self.state.fit_test_generation.wrapping_add(1);
+                let fit_gen = self.state.fit_test_generation;
+                self.state.fit_testing = true;
+                self.state.fit_result = None;
+                self.clear_banner();
+                self.send_worker(WorkerCommand::StartFitTest { kind, fit_gen });
+            }
+            AppMessage::CancelFitTest => {
+                if !self.state.fit_testing {
+                    return;
+                }
+                self.state.fit_test_generation = self.state.fit_test_generation.wrapping_add(1);
+                self.state.fit_testing = false;
+                self.send_worker(WorkerCommand::CancelFitTest);
             }
             AppMessage::StartRenameDevice => {
                 if !self.state.supports_rename() || self.state.rename_in_flight {
@@ -1574,6 +1602,7 @@ impl BudsDashboard {
                 self.state.reset_device_state(true);
                 self.state.battery = BatterySnapshot::default();
                 self.state.battery_from_advert_only = false;
+                self.state.fit_test_generation = self.state.fit_test_generation.wrapping_add(1);
                 if self.state.device_image_url.is_none()
                     && self.state.catalog_sync_done
                     && matches!(self.state.device_image, DeviceImageState::Loading)
@@ -1665,6 +1694,23 @@ impl BudsDashboard {
                 self.state.rename_in_flight = false;
                 self.state.device_name = previous_name;
                 self.show_banner(ctx, BannerSeverity::Error, reason);
+            }
+            AppMessage::FitTestFinished {
+                generation,
+                fit_gen,
+                result,
+                message,
+            } => {
+                if generation != current_gen || fit_gen != self.state.fit_test_generation {
+                    return;
+                }
+                self.state.fit_testing = false;
+                if let Some(res) = result {
+                    self.state.fit_result = Some(res);
+                }
+                if let Some(msg) = message {
+                    self.show_banner(ctx, BannerSeverity::Warning, msg);
+                }
             }
             AppMessage::FindDeviceFailed {
                 generation,
@@ -1774,6 +1820,7 @@ impl Component for BudsDashboard {
             | AppMessage::FindDeviceFailed { .. }
             | AppMessage::DeviceRenamed { .. }
             | AppMessage::DeviceRenameFailed { .. }
+            | AppMessage::FitTestFinished { .. }
             | AppMessage::ErrorOccurred { .. } => self.handle_worker_event(msg, ctx),
             other => self.handle_user_action(other, ctx),
         }

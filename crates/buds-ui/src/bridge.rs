@@ -10,10 +10,11 @@ use buds_protocol::catalog::ProductCatalog;
 use buds_protocol::commands::{
     RESET_CUSTOM_EQ_VALUE, config_id, encode_preview_custom_eq_value, encode_scene_value,
     encode_select_custom_eq_mode, encode_set_custom_eq_value, parse_bluetooth_info_96k_blocked,
+    parse_fit_test_notify, parse_wear_status,
 };
 use buds_protocol::models::{
-    CommuteMode, EqBand, EqPreset, FindTarget, NoiseMode, SoundScene, SpatialAudioMode,
-    SpatialConfig, VoiceDetectionMode,
+    CommuteMode, EqBand, EqPreset, FindTarget, FitQuality, FitTestEvent, FitTestKind, NoiseMode,
+    SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
 };
 use buds_transport::ble_adv::PassiveAdvertWatcher;
 use buds_transport::ble_gatt::list_paired_devices;
@@ -22,6 +23,7 @@ use buds_transport::session::BudsSession;
 use buds_transport::{PairedDevice, SessionEvent, TransportError};
 use tokio::sync::mpsc;
 
+use crate::audio;
 use crate::cloud;
 use crate::state::AppMessage;
 
@@ -29,6 +31,8 @@ const NOISE_SLIDER_DEBOUNCE: Duration = Duration::from_millis(200);
 const EQ_SLIDER_DEBOUNCE: Duration = Duration::from_millis(180);
 const EQ_SAVE_DEBOUNCE: Duration = Duration::from_millis(650);
 const NOTIF_VOL_DEBOUNCE: Duration = Duration::from_millis(180);
+const FIT_TEST_AUDIO_FALLBACK_DELAY: Duration = Duration::from_millis(1200);
+const FIT_TEST_TIMEOUT: Duration = Duration::from_millis(10500);
 
 /// How `0x0036` (`SCENE_RENDERING`) should be synchronized alongside a `0x001D` spatial write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +81,11 @@ pub enum WorkerCommand {
     SetVirtualSurround(bool),
     SetSpatialAudioMode(SpatialAudioMode),
     SetScene(Option<SoundScene>),
+    StartFitTest {
+        kind: FitTestKind,
+        fit_gen: u64,
+    },
+    CancelFitTest,
     RenameDevice {
         name: String,
         previous_name: String,
@@ -190,6 +199,7 @@ impl Drop for BluetoothBridge {
     fn drop(&mut self) {
         // Signal the worker to stop any active ringing and close Bluetooth handles quietly,
         // waiting briefly (bounded) so stop packets flush without risking a UI-thread hang.
+        audio::stop_playback();
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(done_rx) = self.shutdown_done_rx.take() {
             let _ = done_rx.recv_timeout(Duration::from_millis(700));
@@ -231,12 +241,20 @@ impl<T> DebounceSlot<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveFitTest {
+    kind: FitTestKind,
+    fit_gen: u64,
+    audio_started: bool,
+}
+
 struct WorkerCtx {
     session: Option<BudsSession>,
     generation: u64,
     latest_connect_gen: Arc<AtomicU64>,
     catalog: Arc<RwLock<Option<ProductCatalog>>>,
     active_find_target: Option<FindTarget>,
+    active_fit_test: Option<ActiveFitTest>,
     evt_tx: mpsc::UnboundedSender<SessionEvent>,
     evt_rx: mpsc::UnboundedReceiver<SessionEvent>,
 }
@@ -256,6 +274,7 @@ async fn run_worker_loop<F>(
         latest_connect_gen,
         catalog: Arc::new(RwLock::new(cloud::load_cached_catalog())),
         active_find_target: None,
+        active_fit_test: None,
         evt_tx,
         evt_rx,
     };
@@ -263,6 +282,8 @@ async fn run_worker_loop<F>(
     let mut pending_eq_preview: DebounceSlot<Vec<EqBand>> = DebounceSlot::new(EQ_SLIDER_DEBOUNCE);
     let mut pending_eq_save: DebounceSlot<Vec<EqBand>> = DebounceSlot::new(EQ_SAVE_DEBOUNCE);
     let mut pending_notif_vol: DebounceSlot<u8> = DebounceSlot::new(NOTIF_VOL_DEBOUNCE);
+    let mut fit_audio_fallback: DebounceSlot<()> = DebounceSlot::new(FIT_TEST_AUDIO_FALLBACK_DELAY);
+    let mut fit_timeout: DebounceSlot<()> = DebounceSlot::new(FIT_TEST_TIMEOUT);
 
     loop {
         tokio::select! {
@@ -273,7 +294,28 @@ async fn run_worker_loop<F>(
                 if sync_commute {
                     pending_noise.clear();
                 }
+                let fit_notify_event = if let Some(active) = ctx.active_fit_test
+                    && let SessionEvent::ConfigNotified {
+                        config_id,
+                        ref value,
+                    } = evt
+                    && config_id == active.kind.result_config_id()
+                {
+                    parse_fit_test_notify(value)
+                } else {
+                    None
+                };
                 dispatch_session_event(ctx.generation, evt, &*on_msg);
+                if let Some(fit_evt) = fit_notify_event {
+                    handle_fit_notify(
+                        fit_evt,
+                        &mut ctx,
+                        &mut fit_audio_fallback,
+                        &mut fit_timeout,
+                        &*on_msg,
+                    )
+                    .await;
+                }
                 if let Some(s) = ctx.session.as_mut() {
                     if sync_noise {
                         read_and_emit(s, ctx.generation, config_id::NOISE_LEVEL, &*on_msg).await;
@@ -286,10 +328,45 @@ async fn run_worker_loop<F>(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     WorkerCommand::Shutdown => {
+                        audio::stop_playback();
+                        fit_audio_fallback.clear();
+                        fit_timeout.clear();
+                        if let Some(active) = ctx.active_fit_test.take()
+                            && let Some(s) = ctx.session.as_mut()
+                        {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                s.set_ear_fit_test(active.kind, false),
+                            )
+                            .await;
+                        }
                         if let Some(s) = ctx.session.take() {
                             s.close_quiet().await;
                         }
                         break;
+                    }
+                    WorkerCommand::StartFitTest { kind, fit_gen } => {
+                        start_fit_test(
+                            kind,
+                            fit_gen,
+                            &mut ctx,
+                            &mut fit_audio_fallback,
+                            &mut fit_timeout,
+                            &*on_msg,
+                        )
+                        .await;
+                    }
+                    WorkerCommand::CancelFitTest => {
+                        finish_fit_test(
+                            &mut ctx,
+                            &mut fit_audio_fallback,
+                            &mut fit_timeout,
+                            true,
+                            None,
+                            None,
+                            &*on_msg,
+                        )
+                        .await;
                     }
                     WorkerCommand::SyncCatalog => {
                         let on_msg_bg = std::sync::Arc::clone(&on_msg);
@@ -367,10 +444,13 @@ async fn run_worker_loop<F>(
                     other => {
                         match &other {
                             WorkerCommand::Connect { .. } => {
+                                audio::stop_playback();
                                 pending_noise.clear();
                                 pending_eq_preview.clear();
                                 pending_eq_save.clear();
                                 pending_notif_vol.clear();
+                                fit_audio_fallback.clear();
+                                fit_timeout.clear();
                             }
                             WorkerCommand::SetNoiseMode(_) | WorkerCommand::SetCommuteMode(_) => {
                                 pending_noise.clear();
@@ -426,6 +506,34 @@ async fn run_worker_loop<F>(
                     .await;
                 }
             }
+            () = fit_audio_fallback.wait() => {
+                if fit_audio_fallback.take().is_some()
+                    && let Some(active) = ctx.active_fit_test.as_mut()
+                    && !active.audio_started
+                {
+                    if let Err(err_code) = audio::play_fit_test_cue() {
+                        tracing::warn!(err_code, "PlaySoundW failed on fit test fallback start");
+                    }
+                    active.audio_started = true;
+                }
+            }
+            () = fit_timeout.wait() => {
+                if fit_timeout.take().is_some() && ctx.active_fit_test.is_some() {
+                    finish_fit_test(
+                        &mut ctx,
+                        &mut fit_audio_fallback,
+                        &mut fit_timeout,
+                        true,
+                        None,
+                        Some(
+                            "Fit test timed out. Make sure both earphones are in your ears and set as your Windows audio output."
+                                .into(),
+                        ),
+                        &*on_msg,
+                    )
+                    .await;
+                }
+            }
             res = async {
                 if let Some(s) = ctx.session.as_mut() {
                     s.recv_unsolicited().await
@@ -435,12 +543,16 @@ async fn run_worker_loop<F>(
             } => {
                 if let Err(err) = res {
                     tracing::warn!(%err, "control link closed while idle");
+                    audio::stop_playback();
                     ctx.session = None;
                     ctx.active_find_target = None;
+                    ctx.active_fit_test = None;
                     pending_noise.clear();
                     pending_eq_preview.clear();
                     pending_eq_save.clear();
                     pending_notif_vol.clear();
+                    fit_audio_fallback.clear();
+                    fit_timeout.clear();
                     on_msg(AppMessage::SessionDisconnected {
                         generation: ctx.generation,
                         reason: err.to_string(),
@@ -552,6 +664,15 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
     let prev_gen = ctx.generation;
     ctx.generation = generation;
     ctx.active_find_target = None;
+    if let Some(active) = ctx.active_fit_test.take()
+        && let Some(prev) = ctx.session.as_mut()
+    {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            prev.set_ear_fit_test(active.kind, false),
+        )
+        .await;
+    }
     if let Some(prev) = ctx.session.take() {
         prev.close_quiet().await;
         drain_session_events(prev_gen, &mut ctx.evt_rx, on_msg);
@@ -585,6 +706,7 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             let probe_ids = [
                 config_id::NOISE_LEVEL,
                 config_id::WEAR_STATUS,
+                config_id::FIT_CAPABILITY,
                 config_id::FIND_DEVICE,
                 config_id::BLUETOOTH_INFO,
                 config_id::EQ_PRESET,
@@ -843,6 +965,8 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         }
         WorkerCommand::SyncCatalog
         | WorkerCommand::FetchDeviceImage { .. }
+        | WorkerCommand::StartFitTest { .. }
+        | WorkerCommand::CancelFitTest
         | WorkerCommand::Shutdown => {}
     }
 }
@@ -1237,5 +1361,186 @@ async fn apply_eq_preset<F: Fn(AppMessage)>(
     read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
     if preset == EqPreset::Personalized && s.is_config_verified(config_id::CUSTOM_EQ) {
         read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+    }
+}
+
+async fn start_fit_test<F: Fn(AppMessage)>(
+    kind: FitTestKind,
+    fit_gen: u64,
+    ctx: &mut WorkerCtx,
+    fit_audio_fallback: &mut DebounceSlot<()>,
+    fit_timeout: &mut DebounceSlot<()>,
+    on_msg: &F,
+) {
+    audio::stop_playback();
+    ctx.active_fit_test = None;
+    fit_audio_fallback.clear();
+    fit_timeout.clear();
+
+    let Some(s) = ctx.session.as_mut() else {
+        on_msg(AppMessage::FitTestFinished {
+            generation: ctx.generation,
+            fit_gen,
+            result: None,
+            message: Some("Connect your earphones before running the fit test.".into()),
+        });
+        return;
+    };
+
+    // For ear-canal fit tests (3013), verify both earphones are worn via 0x000C before starting.
+    if kind == FitTestKind::EarCanal
+        && let Ok(tlvs) = s.read_configs(&[config_id::WEAR_STATUS]).await
+        && let Some(wear) = tlvs
+            .iter()
+            .find(|t| t.config_id == config_id::WEAR_STATUS)
+            .and_then(|t| parse_wear_status(&t.value))
+        && !wear.both_worn()
+    {
+        on_msg(AppMessage::FitTestFinished {
+            generation: ctx.generation,
+            fit_gen,
+            result: None,
+            message: Some("Place earphones in both ears before starting the test".into()),
+        });
+        return;
+    }
+
+    if let Err(err) = s.set_ear_fit_test(kind, true).await {
+        let message = match &err {
+            TransportError::RcspStatus { status: 9, .. } => {
+                "Place earphones in both ears before starting the test".into()
+            }
+            TransportError::RcspStatus { status: 10, .. } => {
+                "End your current call before starting the test.".into()
+            }
+            _ => format_write_error(
+                "start ear tip fit test",
+                "make sure both earphones are in your ears",
+                &err,
+            ),
+        };
+        on_msg(AppMessage::FitTestFinished {
+            generation: ctx.generation,
+            fit_gen,
+            result: None,
+            message: Some(message),
+        });
+        return;
+    }
+
+    ctx.active_fit_test = Some(ActiveFitTest {
+        kind,
+        fit_gen,
+        audio_started: false,
+    });
+    // Wait for firmware `0xF4` code 3 (`ReadyStartAudio`) before playing `fitness_detect.wav`,
+    // with a short fallback timer if a firmware variant omits code 3.
+    fit_audio_fallback.schedule(());
+    fit_timeout.schedule(());
+}
+
+async fn handle_fit_notify<F: Fn(AppMessage)>(
+    evt: FitTestEvent,
+    ctx: &mut WorkerCtx,
+    fit_audio_fallback: &mut DebounceSlot<()>,
+    fit_timeout: &mut DebounceSlot<()>,
+    on_msg: &F,
+) {
+    let Some(active) = ctx.active_fit_test.as_mut() else {
+        return;
+    };
+    let kind = active.kind;
+
+    match evt {
+        FitTestEvent::ReadyStartAudio => {
+            fit_audio_fallback.clear();
+            if !active.audio_started {
+                if let Err(err_code) = audio::play_fit_test_cue() {
+                    tracing::warn!(err_code, "PlaySoundW failed while starting fit test cue");
+                }
+                active.audio_started = true;
+            }
+        }
+        FitTestEvent::NotInEars => {
+            finish_fit_test(
+                ctx,
+                fit_audio_fallback,
+                fit_timeout,
+                false,
+                None,
+                Some("Place earphones in both ears before starting the test".into()),
+                on_msg,
+            )
+            .await;
+        }
+        FitTestEvent::InCall => {
+            finish_fit_test(
+                ctx,
+                fit_audio_fallback,
+                fit_timeout,
+                false,
+                None,
+                Some("End your current call before starting the test.".into()),
+                on_msg,
+            )
+            .await;
+        }
+        FitTestEvent::Result { left, right } => {
+            audio::stop_playback();
+            // For ear-canal fit tests (3013), enable Personalized ANC (0x003B) when both pass.
+            if kind == FitTestKind::EarCanal
+                && left == FitQuality::Good
+                && right == FitQuality::Good
+                && let Some(s) = ctx.session.as_mut()
+                && s.is_config_verified(config_id::PERSONALIZED_ANC)
+            {
+                let _ = s
+                    .write_verified_config(config_id::PERSONALIZED_ANC, vec![0x01])
+                    .await;
+                read_and_emit(s, ctx.generation, config_id::PERSONALIZED_ANC, on_msg).await;
+            }
+            finish_fit_test(
+                ctx,
+                fit_audio_fallback,
+                fit_timeout,
+                false,
+                Some((left, right)),
+                None,
+                on_msg,
+            )
+            .await;
+        }
+        FitTestEvent::Pending => {}
+    }
+}
+
+async fn finish_fit_test<F: Fn(AppMessage)>(
+    ctx: &mut WorkerCtx,
+    fit_audio_fallback: &mut DebounceSlot<()>,
+    fit_timeout: &mut DebounceSlot<()>,
+    send_stop: bool,
+    result: Option<(FitQuality, FitQuality)>,
+    message: Option<String>,
+    on_msg: &F,
+) {
+    audio::stop_playback();
+    let prev = ctx.active_fit_test.take();
+    fit_audio_fallback.clear();
+    fit_timeout.clear();
+
+    if send_stop
+        && let Some(active) = prev
+        && let Some(s) = ctx.session.as_mut()
+    {
+        let _ = s.set_ear_fit_test(active.kind, false).await;
+    }
+
+    if let Some(active) = prev {
+        on_msg(AppMessage::FitTestFinished {
+            generation: ctx.generation,
+            fit_gen: active.fit_gen,
+            result,
+            message,
+        });
     }
 }

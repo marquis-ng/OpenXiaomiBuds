@@ -7,9 +7,9 @@ use buds_protocol::catalog::{CloudDeviceInfo, ProductCatalog};
 use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
 use buds_protocol::models::{
     AncDepthControl, BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FindTarget,
-    FirmwareVersion, GestureEntry, GestureSide, GestureType, MAINSTREAM_EQ_PRESETS, NoiseCycleMask,
-    NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
-    WearStatus, standard_transparency_levels,
+    FirmwareVersion, FitQuality, FitTestKind, GestureEntry, GestureSide, GestureType,
+    MAINSTREAM_EQ_PRESETS, NoiseCycleMask, NoiseMode, NotificationVolume, SoundScene,
+    SpatialAudioMode, SpatialConfig, VoiceDetectionMode, WearStatus, standard_transparency_levels,
 };
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
@@ -208,6 +208,9 @@ pub struct AppState {
     pub dual_connection: bool,
     pub find_expanded: bool,
     pub find_ringing: Option<FindTarget>,
+    pub fit_testing: bool,
+    pub fit_test_generation: u64,
+    pub fit_result: Option<(FitQuality, FitQuality)>,
     pub rename_in_flight: bool,
     pub rename_draft: String,
     pub pending_dialog: Option<ConfirmDialog>,
@@ -281,6 +284,9 @@ impl Default for AppState {
             dual_connection: false,
             find_expanded: false,
             find_ringing: None,
+            fit_testing: false,
+            fit_test_generation: 0,
+            fit_result: None,
             rename_in_flight: false,
             rename_draft: String::new(),
             pending_dialog: None,
@@ -369,6 +375,8 @@ impl AppState {
         self.dual_connection = false;
         self.find_expanded = false;
         self.find_ringing = None;
+        self.fit_testing = false;
+        self.fit_result = None;
         self.rename_in_flight = false;
         self.rename_draft.clear();
         self.pending_dialog = None;
@@ -593,6 +601,21 @@ impl AppState {
             .unwrap_or(true)
     }
 
+    /// Returns the fit test protocol for the connected earphones, if supported.
+    ///
+    /// Strictly gated by cloud `func_list` (`3003` -> `EarTip` `0x0005`/`0x0006`,
+    /// `3013` -> `EarCanal` `0x003C`/`0x003D`). Never gated by `0x003E`, which only
+    /// indicates whether saved ear-canal calibration data already exists on the earbuds.
+    pub fn fit_test_kind(&self) -> Option<FitTestKind> {
+        if !self.is_connected() {
+            return None;
+        }
+        self.cloud_device
+            .as_ref()
+            .filter(|dev| !dev.func_list.is_empty())
+            .and_then(CloudDeviceInfo::fit_test_kind)
+    }
+
     pub fn active_noise_level(&self) -> u8 {
         match self.noise_mode {
             NoiseMode::Transparency => self.transparency_level,
@@ -740,6 +763,8 @@ pub enum AppMessage {
     SetWearDetection(bool),
     SetFindExpanded(bool),
     RequestFindDevice(FindTarget),
+    StartFitTest,
+    CancelFitTest,
     StartRenameDevice,
     RenameDraftChanged(String),
     DeviceRenamed {
@@ -750,6 +775,12 @@ pub enum AppMessage {
         generation: u64,
         previous_name: String,
         reason: String,
+    },
+    FitTestFinished {
+        generation: u64,
+        fit_gen: u64,
+        result: Option<(FitQuality, FitQuality)>,
+        message: Option<String>,
     },
     DialogClosed(bool),
 

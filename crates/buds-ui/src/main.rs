@@ -3,6 +3,8 @@
 //! Entry point for the native Windows 10/11 `WinUI` 3 Xiaomi/Redmi TWS companion.
 
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 mod bridge;
 #[cfg(windows)]
 mod cloud;
