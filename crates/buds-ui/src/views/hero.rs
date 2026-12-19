@@ -136,9 +136,9 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
         .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
         .column_spacing(10.0)
         .children((
-            battery_column("L", state.battery.left, 0),
-            battery_column("R", state.battery.right, 1),
-            battery_column("Case", state.battery.case, 2),
+            battery_column("L", state.battery.left, 0, state.is_light_theme),
+            battery_column("R", state.battery.right, 1, state.is_light_theme),
+            battery_column("Case", state.battery.case, 2, state.is_light_theme),
         ));
     top_items.push(keyed("sidebar-battery", battery_grid));
 
@@ -404,17 +404,25 @@ const LOW_BATTERY_PERCENT: u8 = 20;
 
 /// Drop-in shim for `WinUI` 3 `SystemFillColorSuccessBrush` until `windows-reactor` exposes
 /// `ThemeBrush::SystemSuccess` (at which point this collapses to `Brush::Theme(...)`).
-fn system_success_brush() -> Brush {
-    Brush::Solid(Color::rgb(0x6C, 0xCB, 0x5F))
+fn system_success_brush(is_light_theme: bool) -> Brush {
+    Brush::Solid(if is_light_theme {
+        Color::rgb(0x0F, 0x7B, 0x0F)
+    } else {
+        Color::rgb(0x6C, 0xCB, 0x5F)
+    })
 }
 
 /// Drop-in shim for `WinUI` 3 `ProgressBarBackground` (`ControlStrongStrokeColorDefaultBrush`)
 /// until `windows-reactor` exposes a matching `ThemeBrush` variant.
-fn control_strong_stroke_brush() -> Brush {
-    Brush::Solid(Color::argb(0x8B, 0xFF, 0xFF, 0xFF))
+fn control_strong_stroke_brush(is_light_theme: bool) -> Brush {
+    Brush::Solid(if is_light_theme {
+        Color::argb(0x72, 0x00, 0x00, 0x00)
+    } else {
+        Color::argb(0x8B, 0xFF, 0xFF, 0xFF)
+    })
 }
 
-fn battery_column(label: &str, reading: BatteryCell, col: i32) -> View {
+fn battery_column(label: &str, reading: BatteryCell, col: i32, is_light_theme: bool) -> View {
     let available = reading.percent.is_some();
     let pct = reading.percent.unwrap_or(0).min(100);
     let charging = available && reading.charging == Some(true);
@@ -433,7 +441,7 @@ fn battery_column(label: &str, reading: BatteryCell, col: i32) -> View {
             .into(),
     ];
 
-    let success_brush = charging.then(system_success_brush);
+    let success_brush = charging.then(|| system_success_brush(is_light_theme));
     if let Some(brush) = success_brush {
         value_items.push(
             FontIcon::new()
@@ -453,7 +461,7 @@ fn battery_column(label: &str, reading: BatteryCell, col: i32) -> View {
     } else {
         Brush::Theme(ThemeBrush::Accent)
     };
-    let track_brush = control_strong_stroke_brush();
+    let track_brush = control_strong_stroke_brush(is_light_theme);
 
     let bar_track = battery_bar(available, pct, fill_brush, track_brush);
 

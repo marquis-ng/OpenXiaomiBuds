@@ -1797,6 +1797,9 @@ impl Component for BudsDashboard {
 
     fn update(&mut self, msg: Self::Message, ctx: &ComponentContext<Self>) {
         match msg {
+            AppMessage::ThemeChanged(is_light) => {
+                self.state.is_light_theme = is_light;
+            }
             AppMessage::NoOp => {}
             AppMessage::ClearInitialFocusSink => {
                 self.state.initial_focus_sink_active = false;

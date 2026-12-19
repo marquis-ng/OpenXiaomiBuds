@@ -227,8 +227,8 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             fit_rows.push(group_row("fit-status", status_row));
         } else if let Some((left, right)) = state.fit_result {
             let mut body_items: Vec<View> = vec![
-                fit_result_line("Left", left),
-                fit_result_line("Right", right),
+                fit_result_line("Left", left, state.is_light_theme),
+                fit_result_line("Right", right, state.is_light_theme),
             ];
             let summary = match (left, right) {
                 (FitQuality::Good, FitQuality::Good) => Some("This fit works great for you!"),
@@ -374,17 +374,25 @@ fn find_target_button(
     keyed(format!("{key_prefix}-{active}"), btn)
 }
 
-fn fit_status_brush(quality: FitQuality) -> Option<Brush> {
+fn fit_status_brush(quality: FitQuality, is_light_theme: bool) -> Option<Brush> {
     match quality {
-        // WinUI 3 SystemFillColorSuccessBrush (#6CCB5F dark).
-        FitQuality::Good => Some(Brush::Solid(Color::rgb(0x6C, 0xCB, 0x5F))),
-        // WinUI 3 SystemFillColorCautionBrush (#FCE100 dark).
-        FitQuality::Adjust => Some(Brush::Solid(Color::rgb(0xFC, 0xE1, 0x00))),
+        // WinUI 3 SystemFillColorSuccessBrush (#0F7B0F light / #6CCB5F dark).
+        FitQuality::Good => Some(Brush::Solid(if is_light_theme {
+            Color::rgb(0x0F, 0x7B, 0x0F)
+        } else {
+            Color::rgb(0x6C, 0xCB, 0x5F)
+        })),
+        // WinUI 3 SystemFillColorCautionBrush (#9D5D00 light / #FCE100 dark).
+        FitQuality::Adjust => Some(Brush::Solid(if is_light_theme {
+            Color::rgb(0x9D, 0x5D, 0x00)
+        } else {
+            Color::rgb(0xFC, 0xE1, 0x00)
+        })),
         FitQuality::Unknown => None,
     }
 }
 
-fn fit_result_line(side: &str, quality: FitQuality) -> View {
+fn fit_result_line(side: &str, quality: FitQuality, is_light_theme: bool) -> View {
     let (glyph, label) = match quality {
         FitQuality::Good => ("\u{E73E}", "Good fit"),
         FitQuality::Adjust => ("\u{E7BA}", "Bad fit"),
@@ -395,7 +403,7 @@ fn fit_result_line(side: &str, quality: FitQuality) -> View {
         .glyph(glyph)
         .font_size(13.0)
         .vertical_alignment(VerticalAlignment::Center);
-    if let Some(brush) = fit_status_brush(quality) {
+    if let Some(brush) = fit_status_brush(quality, is_light_theme) {
         icon = icon.foreground(brush);
     } else {
         icon = icon.opacity(0.65);

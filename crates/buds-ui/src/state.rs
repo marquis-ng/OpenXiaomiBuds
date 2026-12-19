@@ -214,6 +214,7 @@ pub struct AppState {
     pub rename_in_flight: bool,
     pub rename_draft: String,
     pub pending_dialog: Option<ConfirmDialog>,
+    pub is_light_theme: bool,
     /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
     pub toggle_revert_gen: u64,
     pub initial_focus_sink_active: bool,
@@ -290,6 +291,7 @@ impl Default for AppState {
             rename_in_flight: false,
             rename_draft: String::new(),
             pending_dialog: None,
+            is_light_theme: crate::bridge::detect_is_light_theme(),
             toggle_revert_gen: 0,
             initial_focus_sink_active: true,
         }
@@ -717,6 +719,7 @@ impl AppState {
 /// User actions and background Bluetooth/cloud events handled on the `WinUI` 3 UI thread.
 #[derive(Debug, Clone)]
 pub enum AppMessage {
+    ThemeChanged(bool),
     NoOp,
     ClearInitialFocusSink,
     SelectTab(ActiveTab),

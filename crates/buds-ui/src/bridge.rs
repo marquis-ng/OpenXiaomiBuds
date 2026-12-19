@@ -171,6 +171,8 @@ impl BluetoothBridge {
                         }
                     };
 
+                    let _theme_watcher = start_theme_watcher(std::sync::Arc::clone(&on_msg));
+
                     run_worker_loop(&mut cmd_rx, worker_latest_gen, on_msg).await;
                     let _ = done_tx.send(());
                 });
@@ -1543,4 +1545,84 @@ async fn finish_fit_test<F: Fn(AppMessage)>(
             message,
         });
     }
+}
+
+#[cfg(windows)]
+struct ThemeWatcher {
+    settings: windows::UI::ViewManagement::UISettings,
+    token: i64,
+}
+
+#[cfg(windows)]
+impl Drop for ThemeWatcher {
+    fn drop(&mut self) {
+        let _ = self.settings.RemoveColorValuesChanged(self.token);
+    }
+}
+
+#[cfg(windows)]
+fn is_light_background(settings: &windows::UI::ViewManagement::UISettings) -> Option<bool> {
+    use windows::UI::ViewManagement::UIColorType;
+    let bg = settings.GetColorValue(UIColorType::Background).ok()?;
+    Some((5 * u32::from(bg.G) + 2 * u32::from(bg.R) + u32::from(bg.B)) > (8 * 128))
+}
+
+#[cfg(windows)]
+pub(crate) fn detect_is_light_theme() -> bool {
+    windows::UI::ViewManagement::UISettings::new()
+        .ok()
+        .and_then(|settings| is_light_background(&settings))
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn detect_is_light_theme() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn start_theme_watcher<F>(on_msg: std::sync::Arc<F>) -> Option<ThemeWatcher>
+where
+    F: Fn(AppMessage) + Send + Sync + 'static,
+{
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::ViewManagement::UISettings;
+    use windows_core::{IInspectable, Ref};
+
+    let settings = match UISettings::new() {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(%err, "failed to create WinRT UISettings for theme watcher");
+            return None;
+        }
+    };
+    if let Some(is_light) = is_light_background(&settings) {
+        on_msg(AppMessage::ThemeChanged(is_light));
+    }
+    let handler = TypedEventHandler::<UISettings, IInspectable>::new(
+        move |sender: Ref<'_, UISettings>, _| {
+            if let Some(s) = sender.as_ref()
+                && let Some(is_light) = is_light_background(s)
+            {
+                on_msg(AppMessage::ThemeChanged(is_light));
+            }
+            Ok(())
+        },
+    );
+    let token = match settings.ColorValuesChanged(&handler) {
+        Ok(tok) => tok,
+        Err(err) => {
+            tracing::warn!(%err, "failed to subscribe to UISettings::ColorValuesChanged");
+            return None;
+        }
+    };
+    Some(ThemeWatcher { settings, token })
+}
+
+#[cfg(not(windows))]
+fn start_theme_watcher<F>(_on_msg: std::sync::Arc<F>) -> Option<()>
+where
+    F: Fn(AppMessage) + Send + Sync + 'static,
+{
+    None
 }
