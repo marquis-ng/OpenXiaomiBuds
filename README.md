@@ -4,4 +4,38 @@ An **unofficial**, open-source, pure-Rust **Windows 10/11 WinUI 3** desktop comp
 
 > **Disclaimer:** OpenXiaomiBuds is an independent community project and is not affiliated with, endorsed by, or sponsored by Xiaomi Corporation.
 
-The protocol, Windows Bluetooth transport, and WinUI 3 desktop crates are under active development.
+## Features
+
+- **Noise Control:** Switch between Noise cancellation, Transparency, and Off; adjust continuous ANC depth or transparency modes; toggle Smart, Adaptive, Personalized ANC, and Immersive commute.
+- **Sound & Equalizer:** Switch Audio balance presets, tune a vertical 10-band graphic Custom EQ with live preview and debounced save, and configure Dimensional audio (Xiaomi & Dolby Audio modes, Track head movement, Scene rendering, Immersive sound, Immersive sound prompts, Notification sound volume) and Adaptive audio.
+- **Gestures & Noise Control Cycle:** Remap per-ear touch gestures (`0x02`) while preserving phone-only actions, and customize per-ear long-press noise control cycles (`0x0A`) with minimum-two-mode enforcement.
+- **Device & Multi-Bud Management:** Auto-connect to OS-connected earbuds, switch between multiple paired Xiaomi/Redmi earbuds with cached official per-color artwork, toggle In-ear detection, Take calls automatically, Voice detection, Dual connection, and Low latency, run the Ear tip fit test with a tuned royalty-free acoustic cue, rename paired earphones, and ring individual or both earbuds with Find your earphones.
+
+## Architecture
+
+| Crate | Role | Platforms |
+|---|---|---|
+| `crates/buds-protocol` | OS-agnostic RCSP (`FE DC BA ... EF`) frame codec, TLV parsers, 8-round authentication cipher `T(R)`, BLE/SPP auth state machines, `0xFD2D` passive advertisement parser, cloud product catalog parser, and write-safety allowlist | All OS |
+| `crates/buds-transport` | Windows WinRT BLE GATT primary transport (`0xAF00`, `AF05`/`AF06` fallback `AF07`/`AF08`), WinRT RFCOMM/SPP fallback (`0xFD2D` → Xiaomi SPP → standard SPP), passive `0xFD2D` advertisement watcher, and authenticated single-in-flight `BudsSession` with read-before-write enforcement | Windows (trait compiles cross-platform) |
+| `crates/buds-ui` | Native Windows 10/11 **WinUI 3** (`OpenXiaomiBuds.exe`, `windows-reactor 0.101.0`, `Mica` backdrop, Fluent `CardBackground` sections, WinHTTP cloud catalog/artwork cache, embedded multi-resolution Fluent icon) | Windows |
+
+## Safety & Scope Boundaries
+
+- **Read-before-write enforcement:** `BudsSession` blocks stateful config writes unless that config ID has been successfully read in the active session (write-only triggers such as device rename, time sync, ear tip fit test, and Find your earphones are handled separately).
+- **Hard write allowlist:** Only in-scope user-facing configs and vendor types (`0x04` noise mode, `0x06` inverted wear detection) can be encoded for transmission. OTA/DFU, factory reset, XiaoAi, cloud/account, recording, translation, TTS, and niche hardware IDs are permanently excluded.
+
+## Building on Windows 10/11
+
+Requires Rust `1.95+` (MSVC toolchain) and Windows 10/11 (Windows' built-in `curl.exe` and `tar.exe` are used on first build by `windows-reactor-setup` to stage the self-contained Windows App Runtime).
+
+```powershell
+# Run cross-platform protocol & transport unit tests
+cargo test -p buds-protocol -p buds-transport
+
+# Build and launch OpenXiaomiBuds
+cargo run -p buds-ui --bin OpenXiaomiBuds
+```
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
