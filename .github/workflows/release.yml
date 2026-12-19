@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+  build:
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Build Windows app
+        run: cargo build --locked -p buds-ui --release
+
+      - name: Stage self-contained runtime bundle
+        run: |
+          $src = "target/release"
+          $dist = "dist"
+          $skipDirs = @('build', 'deps', 'examples', 'incremental', '.fingerprint')
+
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          New-Item -ItemType Directory -Force $dist | Out-Null
+
+          # Copy OpenXiaomiBuds.exe and self-contained Windows App Runtime files staged by windows-reactor-setup
+          Get-ChildItem $src | Where-Object {
+            ($_.PSIsContainer -and $_.Name -notin $skipDirs) -or
+            $_.Name -eq 'OpenXiaomiBuds.exe' -or
+            $_.Extension -in '.dll', '.pri'
+          } | Copy-Item -Destination $dist -Recurse -Force
+
+          if (-not (Test-Path "$dist/OpenXiaomiBuds.exe")) {
+            throw "OpenXiaomiBuds.exe missing from staged dist folder"
+          }
+          Compress-Archive -Path "$dist\*" -DestinationPath "target\OpenXiaomiBuds-win64-portable.zip" -Force
+
+      - name: Build Inno Setup installer
+        run: iscc installer\OpenXiaomiBuds.iss
+
+      - name: Upload portable bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenXiaomiBuds-portable
+          path: target/OpenXiaomiBuds-win64-portable.zip
+          if-no-files-found: error
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenXiaomiBuds-installer
+          path: target/installer/OpenXiaomiBuds-Setup.exe
+          if-no-files-found: error
