@@ -17,7 +17,118 @@ fn main() {
 }
 
 #[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Handle was created by `CreateMutexW` and owned exclusively by this guard.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_window() {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, IsIconic, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
+    };
+    use windows_core::BOOL;
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut title = [0u16; 64];
+        // SAFETY: `title` is a valid writable UTF-16 buffer for `GetWindowTextW`.
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let Ok(title_len) = usize::try_from(title_len) else {
+            return BOOL(1);
+        };
+        if String::from_utf16_lossy(&title[..title_len]) != "OpenXiaomiBuds" {
+            return BOOL(1);
+        }
+
+        let mut class = [0u16; 128];
+        // SAFETY: `class` is a valid writable UTF-16 buffer for `GetClassNameW`.
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
+        if class_len <= 0 {
+            return BOOL(1);
+        }
+        let Ok(class_len) = usize::try_from(class_len) else {
+            return BOOL(1);
+        };
+        let class_name = String::from_utf16_lossy(&class[..class_len]);
+        if class_name == "Microsoft.UI.Windowing.DesktopWindow"
+            || class_name == "WinUIDesktopWin32WindowClass"
+        {
+            // SAFETY: `lparam` points to `found: HWND` on the caller's stack for the duration of `EnumWindows`.
+            unsafe {
+                let out = lparam.0 as *mut HWND;
+                *out = hwnd;
+            }
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut found = HWND::default();
+    // SAFETY: `found` lives on the stack for the entire synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut found as isize));
+        if !found.is_invalid() {
+            if IsIconic(found).as_bool() {
+                let _ = ShowWindow(found, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(found, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(found);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows_core::w;
+
+    // SAFETY: Constant NUL-terminated UTF-16 mutex name; return handle is checked before wrapping.
+    match unsafe { CreateMutexW(None, false, w!(r"Local\OpenXiaomiBuds.SingleInstance")) } {
+        Ok(handle) => {
+            // SAFETY: Immediately inspects thread-local last error from `CreateMutexW`.
+            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if already_exists {
+                // SAFETY: `handle` is a valid mutex handle to release before exiting.
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                }
+                focus_existing_window();
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+        Err(err) => {
+            if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                focus_existing_window();
+                return None;
+            }
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
 fn main() -> windows_core::Result<()> {
+    let Some(_instance_guard) = acquire_single_instance() else {
+        return Ok(());
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
