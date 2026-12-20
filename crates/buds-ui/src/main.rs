@@ -9,6 +9,8 @@ mod bridge;
 #[cfg(windows)]
 mod cloud;
 #[cfg(windows)]
+mod notify;
+#[cfg(windows)]
 mod prefs;
 #[cfg(windows)]
 mod state;

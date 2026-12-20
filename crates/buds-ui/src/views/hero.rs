@@ -18,6 +18,7 @@ use windows_reactor::{
 };
 
 use super::{BudsDashboard, accent_pill_indicator, glyphs};
+use crate::notify::LOW_BATTERY_PERCENT;
 use crate::state::{ActiveTab, AppMessage, AppState, DeviceImageState};
 
 #[allow(clippy::too_many_lines)]
@@ -415,9 +416,6 @@ fn nav_item(
     }
     wrapper.into()
 }
-
-/// Low-battery warning threshold (percent), matching Xiaomi Earbuds `BatteryView`.
-const LOW_BATTERY_PERCENT: u8 = 20;
 
 /// Drop-in shim for `WinUI` 3 `SystemFillColorSuccessBrush` until `windows-reactor` exposes
 /// `ThemeBrush::SystemSuccess` (at which point this collapses to `Brush::Theme(...)`).

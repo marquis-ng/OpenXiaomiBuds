@@ -90,12 +90,198 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) {
     let _ = std::fs::remove_file(&tmp);
 }
 
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("gif")
+    } else {
+        None
+    }
+}
+
 fn looks_like_image(bytes: &[u8]) -> bool {
-    // PNG, JPEG, WebP (RIFF....WEBP), or GIF
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
-        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
-        || bytes.starts_with(b"GIF8")
+    image_extension(bytes).is_some()
+}
+
+/// Returns a 1:1 square transparent PNG path for a cached product artwork URL, suitable
+/// for Windows 11 Toast `appLogoOverride` (which center-crops non-square images).
+pub fn cached_image_path_for_toast(url: &str) -> Option<PathBuf> {
+    let raw_path = image_cache_path(url)?;
+    let bytes = std::fs::read(&raw_path).ok()?;
+    let ext = image_extension(&bytes)?;
+
+    #[cfg(windows)]
+    {
+        let square_path = raw_path.with_extension("toast.png");
+        if square_path.exists() {
+            return Some(square_path);
+        }
+        if let Some(png_bytes) = pad_image_to_square_png(&bytes) {
+            atomic_write(&square_path, &png_bytes);
+            if square_path.exists() {
+                return Some(square_path);
+            }
+        }
+    }
+
+    let typed_path = raw_path.with_extension(ext);
+    if !typed_path.exists() {
+        atomic_write(&typed_path, &bytes);
+    }
+    typed_path.exists().then_some(typed_path)
+}
+
+/// Decodes any WIC-supported image (PNG/JPEG/WebP/GIF) and centers it inside a 1:1
+/// transparent PNG canvas with a small breathing margin so Windows 11 `appLogoOverride`
+/// never crops wide earbud artwork.
+#[cfg(windows)]
+#[allow(clippy::too_many_lines)]
+fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, STATFLAG_NONAME, STREAM_SEEK_SET,
+    };
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    // SAFETY: Runs on the WinUI 3 STA UI thread where COM is already initialized.
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
+
+    let in_stream = unsafe { factory.CreateStream() }.ok()?;
+    unsafe { in_stream.InitializeFromMemory(input_bytes) }.ok()?;
+
+    let decoder = unsafe {
+        factory.CreateDecoderFromStream(
+            &in_stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )
+    }
+    .ok()?;
+    let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+
+    let mut width = 0u32;
+    let mut height = 0u32;
+    unsafe { frame.GetSize(&raw mut width, &raw mut height) }.ok()?;
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+
+    let converter = unsafe { factory.CreateFormatConverter() }.ok()?;
+    unsafe {
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .ok()?;
+
+    let src_stride = width.checked_mul(4)?;
+    let src_len = usize::try_from(src_stride.checked_mul(height)?).ok()?;
+    let mut src_pixels = vec![0u8; src_len];
+    unsafe { converter.CopyPixels(std::ptr::null(), src_stride, &mut src_pixels) }.ok()?;
+
+    let src_row_bytes = usize::try_from(src_stride).ok()?;
+    let w_usize = usize::try_from(width).ok()?;
+    let h_usize = usize::try_from(height).ok()?;
+
+    // Trim transparent outer margins so the earbuds fill the full 48x48 toast logo slot.
+    let mut min_x = w_usize;
+    let mut min_y = h_usize;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h_usize {
+        let row = &src_pixels[y * src_row_bytes..(y + 1) * src_row_bytes];
+        for x in 0..w_usize {
+            if row[x * 4 + 3] > 8 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let (crop_x, crop_y, crop_w, crop_h) = if min_x <= max_x && min_y <= max_y {
+        (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+    } else {
+        (0, 0, w_usize, h_usize)
+    };
+
+    let side = u32::try_from(crop_w.max(crop_h)).ok()?;
+    let dst_stride = side.checked_mul(4)?;
+    let dst_len = usize::try_from(dst_stride.checked_mul(side)?).ok()?;
+    let mut dst_pixels = vec![0u8; dst_len];
+
+    let side_usize = usize::try_from(side).ok()?;
+    let offset_x = (side_usize - crop_w) / 2;
+    let offset_y = (side_usize - crop_h) / 2;
+    let dst_row_bytes = usize::try_from(dst_stride).ok()?;
+    let crop_row_bytes = crop_w * 4;
+
+    for y in 0..crop_h {
+        let src_start = (crop_y + y) * src_row_bytes + crop_x * 4;
+        let dst_start = (offset_y + y) * dst_row_bytes + offset_x * 4;
+        dst_pixels[dst_start..dst_start + crop_row_bytes]
+            .copy_from_slice(&src_pixels[src_start..src_start + crop_row_bytes]);
+    }
+
+    // SAFETY: `SHCreateMemStream(None)` allocates a growable in-memory COM `IStream`.
+    let out_stream = unsafe { SHCreateMemStream(None) }?;
+    let encoder =
+        unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) }.ok()?;
+    unsafe {
+        encoder.Initialize(
+            &out_stream,
+            windows::Win32::Graphics::Imaging::WICBitmapEncoderNoCache,
+        )
+    }
+    .ok()?;
+
+    let mut enc_frame = None;
+    unsafe { encoder.CreateNewFrame(&raw mut enc_frame, std::ptr::null_mut()) }.ok()?;
+    let enc_frame = enc_frame?;
+    unsafe { enc_frame.Initialize(None) }.ok()?;
+    unsafe { enc_frame.SetSize(side, side) }.ok()?;
+    let mut pixel_format = GUID_WICPixelFormat32bppBGRA;
+    unsafe { enc_frame.SetPixelFormat(&raw mut pixel_format) }.ok()?;
+    unsafe { enc_frame.WritePixels(side, dst_stride, &dst_pixels) }.ok()?;
+    unsafe { enc_frame.Commit() }.ok()?;
+    unsafe { encoder.Commit() }.ok()?;
+
+    let mut stat = windows::Win32::System::Com::STATSTG::default();
+    unsafe { out_stream.Stat(&raw mut stat, STATFLAG_NONAME) }.ok()?;
+    let out_len = usize::try_from(stat.cbSize).ok()?;
+    if out_len == 0 || out_len > MAX_IMAGE_BYTES {
+        return None;
+    }
+    unsafe { out_stream.Seek(0, STREAM_SEEK_SET, None) }.ok()?;
+    let mut out_bytes = vec![0u8; out_len];
+    let mut read = 0u32;
+    let hr = unsafe {
+        out_stream.Read(
+            out_bytes.as_mut_ptr().cast(),
+            u32::try_from(out_len).ok()?,
+            Some(&raw mut read),
+        )
+    };
+    if hr.is_err() {
+        return None;
+    }
+    out_bytes.truncate(usize::try_from(read).ok()?);
+    Some(out_bytes)
 }
 
 /// Loads cached per-device visual metadata (`device_id -> CachedDeviceVisual`).
