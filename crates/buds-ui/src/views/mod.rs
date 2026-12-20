@@ -18,6 +18,7 @@ use crate::state::{
     ActiveTab, AppMessage, AppState, BannerSeverity, ConfirmDialog, ConnectionStatus,
     DeviceImageState, SavedWindowPlacement, app_data_dir, save_last_device_id, save_ui_prefs,
 };
+use crate::tray::TrayController;
 use buds_protocol::commands::{
     DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, MAX_DEVICE_NAME_BYTES, config_id,
     encode_set_gesture_noise_cycle_value, encode_set_gesture_value,
@@ -556,7 +557,12 @@ fn bool_config_requires_both_worn(id: u16) -> bool {
 pub struct BudsDashboard {
     state: AppState,
     bridge: Option<BluetoothBridge>,
+    tray: Option<TrayController>,
     banner_timer: Option<ComponentTimer>,
+    hook_timer: Option<ComponentTimer>,
+    hook_attempts: u8,
+    start_minimized: bool,
+    in_background: bool,
     last_noise_drag: Option<Instant>,
     last_eq_drag: Option<Instant>,
     last_notif_vol_drag: Option<Instant>,
@@ -569,6 +575,37 @@ impl BudsDashboard {
     fn send_worker(&self, cmd: WorkerCommand) {
         if let Some(b) = &self.bridge {
             b.send(cmd);
+        }
+    }
+
+    fn sync_tray_background(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_background_enabled(self.state.prefs.needs_background());
+        }
+    }
+
+    fn enter_background(&mut self) {
+        if self.in_background {
+            return;
+        }
+        self.in_background = true;
+        self.state.find_ringing = None;
+        self.state.fit_testing = false;
+        self.state.session_generation = self.state.session_generation.wrapping_add(1);
+        let generation = self.state.session_generation;
+        self.state.status = ConnectionStatus::Disconnected;
+        self.send_worker(WorkerCommand::Disconnect { generation });
+    }
+
+    fn enter_foreground(&mut self) {
+        if !self.in_background {
+            return;
+        }
+        self.in_background = false;
+        self.auto_connect_backoff_secs = 0;
+        if !self.state.is_connected() && !self.state.is_connecting() {
+            self.state.auto_connect_attempted = false;
+            self.send_worker(WorkerCommand::RefreshDevices);
         }
     }
 
@@ -735,6 +772,7 @@ impl BudsDashboard {
                 self.state.shortcut_draft = self.state.prefs.active_noise_shortcut();
                 self.state.shortcut_draft_invalid = false;
                 self.state.pending_dialog = Some(ConfirmDialog::EditShortcut);
+                self.sync_tray_background();
             }
             AppMessage::ClearShortcutDraft => {
                 self.state.shortcut_draft = None;
@@ -779,7 +817,26 @@ impl BudsDashboard {
                 }
                 self.state.prefs.low_battery_notifications = enabled;
                 self.state.prefs.save();
+                self.sync_tray_background();
             }
+            AppMessage::HookMainWindow => {
+                let hooked = self
+                    .tray
+                    .as_ref()
+                    .is_some_and(|t| t.ensure_main_window_hooked(self.start_minimized));
+                if hooked {
+                    self.hook_timer = None;
+                } else if self.hook_attempts < 40 {
+                    self.hook_attempts = self.hook_attempts.saturating_add(1);
+                    self.hook_timer = Some(
+                        ctx.set_timeout(Duration::from_millis(75), AppMessage::HookMainWindow),
+                    );
+                } else {
+                    self.hook_timer = None;
+                }
+            }
+            AppMessage::EnteredBackground => self.enter_background(),
+            AppMessage::EnteredForeground => self.enter_foreground(),
             AppMessage::ClearCache => match crate::cloud::clear_cache() {
                 Ok(()) => {
                     self.state.device_visual_cache.clear();
@@ -1067,6 +1124,7 @@ impl BudsDashboard {
                     }
                     self.state.shortcut_draft = None;
                     self.state.shortcut_draft_invalid = false;
+                    self.sync_tray_background();
                     return;
                 }
                 if result != ContentDialogResult::Primary {
@@ -1425,6 +1483,10 @@ impl BudsDashboard {
         // Always couple earbud artwork to the selected device name, even before/without connection.
         self.sync_cloud_device_and_image();
 
+        if self.in_background {
+            return;
+        }
+
         if let Some(mac) = self.pending_os_connect_mac.take()
             && !self.state.is_connected()
             && !self.state.is_connecting()
@@ -1514,7 +1576,11 @@ impl BudsDashboard {
                         }
                     }
                 }
-                if !connected || self.state.is_connected() || self.state.is_connecting() {
+                if !connected
+                    || self.in_background
+                    || self.state.is_connected()
+                    || self.state.is_connecting()
+                {
                     return;
                 }
                 if let Some(dev) = matched {
@@ -1586,7 +1652,8 @@ impl BudsDashboard {
                     let cooldown_elapsed = self.last_auto_connect_at.is_none_or(|t| {
                         t.elapsed() >= Duration::from_secs(self.auto_connect_backoff_secs)
                     });
-                    if !self.state.is_connecting()
+                    if !self.in_background
+                        && !self.state.is_connecting()
                         && cooldown_elapsed
                         && let Some(dev) = self
                             .state
@@ -1865,18 +1932,33 @@ impl BudsDashboard {
 }
 
 impl Component for BudsDashboard {
-    type Input = ();
+    type Input = bool;
     type Message = AppMessage;
 
-    fn create(_input: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
+    fn create(start_minimized: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
+        let start_minimized = *start_minimized;
         let completion = ctx.completion();
+        let bridge_completion = completion.clone();
         let bridge = BluetoothBridge::spawn(move |msg| {
-            let _ = completion.clone().complete(msg);
+            let _ = bridge_completion.clone().complete(msg);
         });
         bridge.send(WorkerCommand::SyncCatalog);
         bridge.send(WorkerCommand::RefreshDevices);
 
         let mut state = AppState::default();
+        let initial_bg = state.prefs.needs_background();
+        let in_background = start_minimized && initial_bg;
+        let icon_path = window_icon_path().map(ToOwned::to_owned);
+        let tray = TrayController::spawn(initial_bg, icon_path, move |msg| {
+            let _ = completion.clone().complete(msg);
+        });
+        let hook_delay = if start_minimized {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(60)
+        };
+        let hook_timer = Some(ctx.set_timeout(hook_delay, AppMessage::HookMainWindow));
+
         // If we have a cached visual for the last-used device, seed its name and start loading
         // its artwork immediately so the sidebar never waits on Bluetooth enumeration.
         if let Some(persisted_id) = state.persisted_device_id.clone()
@@ -1894,7 +1976,12 @@ impl Component for BudsDashboard {
         Self {
             state,
             bridge: Some(bridge),
+            tray: Some(tray),
             banner_timer: None,
+            hook_timer,
+            hook_attempts: 0,
+            start_minimized,
+            in_background,
             last_noise_drag: None,
             last_eq_drag: None,
             last_notif_vol_drag: None,

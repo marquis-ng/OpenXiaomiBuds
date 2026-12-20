@@ -13,6 +13,8 @@ mod prefs;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod views;
 
 #[cfg(not(windows))]
@@ -142,5 +144,13 @@ fn main() -> windows_core::Result<()> {
         )
         .init();
 
-    windows_reactor::App::run_component::<views::BudsDashboard>(())
+    let start_minimized = std::env::args()
+        .skip(1)
+        .any(|arg| arg.eq_ignore_ascii_case("--minimized"));
+
+    if start_minimized {
+        tray::arm_startup_cloak();
+    }
+
+    windows_reactor::App::run_component::<views::BudsDashboard>(start_minimized)
 }

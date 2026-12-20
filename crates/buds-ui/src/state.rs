@@ -748,6 +748,11 @@ pub enum AppMessage {
     SetLowBatteryNotifications(bool),
     ClearCache,
 
+    // Tray & background lifecycle
+    HookMainWindow,
+    EnteredBackground,
+    EnteredForeground,
+
     // User controls
     SetNoiseMode(NoiseMode),
     SetNoiseLevel(u8),

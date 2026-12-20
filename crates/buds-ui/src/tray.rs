@@ -1,0 +1,617 @@
+//! Minimal Windows system tray icon and close-to-tray background lifecycle.
+//!
+//! - Tray icon is shown **only** when background mode is enabled (`prefs.needs_background()`).
+//! - Tooltip is static (`"OpenXiaomiBuds"`).
+//! - Left-click toggles main window visibility; right-click shows a native `Open` / `Quit` menu.
+//! - Subclasses the main `WinUI` 3 window so `WM_CLOSE` hides to tray instead of exiting when
+//!   background mode is active, and `WM_SHOWWINDOW` notifies the dashboard when restored.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::thread::JoinHandle;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HCBT_ACTIVATE,
+    HCBT_CREATEWND, HHOOK, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, IsIconic,
+    IsWindowVisible, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadIconW, LoadImageW, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMINNOACTIVE, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW,
+    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, WH_CBT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_LBUTTONUP, WM_NCDESTROY, WM_RBUTTONUP, WM_SHOWWINDOW, WNDCLASSW,
+};
+use windows_core::{BOOL, HSTRING, PCWSTR, w};
+
+use crate::state::AppMessage;
+
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_SYNC_TRAY: u32 = WM_APP + 2;
+const WM_QUIT_WORKER: u32 = WM_APP + 3;
+
+const TRAY_ICON_ID: u32 = 1;
+const IDM_OPEN: usize = 1001;
+const IDM_QUIT: usize = 1002;
+const MAIN_SUBCLASS_ID: usize = 0x4F58_4254;
+const GWLP_USERDATA: windows::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX =
+    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
+
+static STARTUP_CBT_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+fn is_winui_main_window_class(hwnd: HWND) -> bool {
+    let mut class = [0u16; 128];
+    // SAFETY: `class` is a valid writable UTF-16 buffer.
+    let len = unsafe { GetClassNameW(hwnd, &mut class) };
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&class[..len]);
+    name == "Microsoft.UI.Windowing.DesktopWindow" || name == "WinUIDesktopWin32WindowClass"
+}
+
+fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
+    let value: i32 = i32::from(cloaked);
+    let size = u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4);
+    // SAFETY: `value` is a valid `BOOL`-sized `i32` for `DWMWA_CLOAK`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const value).cast(), size);
+    }
+}
+
+unsafe extern "system" fn startup_cloak_cbt_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if (code == HCBT_CREATEWND.cast_signed() || code == HCBT_ACTIVATE.cast_signed())
+        && wparam.0 != 0
+    {
+        let hwnd = HWND(wparam.0 as *mut core::ffi::c_void);
+        if is_winui_main_window_class(hwnd) {
+            set_window_cloaked(hwnd, true);
+        }
+    }
+    // SAFETY: Forward to the next hook in the chain per Win32 CBT hook contract.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Installs a thread-local `WH_CBT` hook on the UI thread so `--minimized` launches cloak
+/// the `WinUI` 3 window via `DWMWA_CLOAK` before its initial activation, preventing a brief
+/// black frame flash prior to `SW_HIDE`.
+pub fn arm_startup_cloak() {
+    if STARTUP_CBT_HOOK.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    // SAFETY: Installs a thread-local CBT hook on the current UI thread.
+    let tid = unsafe { GetCurrentThreadId() };
+    if let Ok(hook) = unsafe { SetWindowsHookExW(WH_CBT, Some(startup_cloak_cbt_proc), None, tid) }
+    {
+        STARTUP_CBT_HOOK.store(hook.0 as isize, Ordering::Release);
+    }
+}
+
+/// Removes the temporary startup `WH_CBT` cloak hook if still installed.
+pub fn disarm_startup_cloak() {
+    let raw = STARTUP_CBT_HOOK.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        // SAFETY: `raw` is a valid `HHOOK` returned by `SetWindowsHookExW`.
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+        }
+    }
+}
+
+struct TrayShared {
+    background_enabled: AtomicBool,
+    force_exit: AtomicBool,
+    main_hwnd: AtomicIsize,
+    on_msg: Arc<dyn Fn(AppMessage) + Send + Sync>,
+}
+
+struct TrayWindowState {
+    shared: Arc<TrayShared>,
+    icon: HICON,
+    owns_icon: bool,
+    tray_added: bool,
+    taskbar_created_msg: u32,
+}
+
+/// Manages the background Win32 tray thread and main-window close-to-tray subclass.
+pub struct TrayController {
+    shared: Arc<TrayShared>,
+    tray_hwnd: Arc<AtomicIsize>,
+    main_hooked: AtomicBool,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TrayController {
+    pub fn spawn<F>(initial_enabled: bool, icon_path: Option<String>, on_msg: F) -> Self
+    where
+        F: Fn(AppMessage) + Send + Sync + 'static,
+    {
+        let shared = Arc::new(TrayShared {
+            background_enabled: AtomicBool::new(initial_enabled),
+            force_exit: AtomicBool::new(false),
+            main_hwnd: AtomicIsize::new(0),
+            on_msg: Arc::new(on_msg),
+        });
+        let tray_hwnd = Arc::new(AtomicIsize::new(0));
+        let worker_shared = Arc::clone(&shared);
+        let worker_hwnd = Arc::clone(&tray_hwnd);
+
+        let worker = std::thread::Builder::new()
+            .name("buds-tray-worker".into())
+            .spawn(move || run_tray_thread(worker_shared, &worker_hwnd, icon_path.as_deref()))
+            .ok();
+
+        Self {
+            shared,
+            tray_hwnd,
+            main_hooked: AtomicBool::new(false),
+            worker,
+        }
+    }
+
+    pub fn set_background_enabled(&self, enabled: bool) {
+        self.shared
+            .background_enabled
+            .store(enabled, Ordering::Release);
+        let raw = self.tray_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: `hwnd` is the tray worker's message-only window; `PostMessageW` is thread-safe.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_SYNC_TRAY, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Hooks the process's main `WinUI` 3 window on the UI thread to intercept `WM_CLOSE`.
+    /// Returns `true` once the hook is installed.
+    pub fn ensure_main_window_hooked(&self, start_minimized: bool) -> bool {
+        if self.main_hooked.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(hwnd) = find_own_main_window() else {
+            return false;
+        };
+        self.shared
+            .main_hwnd
+            .store(hwnd.0 as isize, Ordering::Release);
+
+        let ref_data = Arc::into_raw(Arc::clone(&self.shared)) as usize;
+        // SAFETY: Called on the UI thread that owns `hwnd`; `ref_data` is reclaimed in `WM_NCDESTROY`.
+        let installed = unsafe {
+            SetWindowSubclass(hwnd, Some(main_window_subclass), MAIN_SUBCLASS_ID, ref_data)
+        }
+        .as_bool();
+        if !installed {
+            // SAFETY: Subclass installation failed, so reclaim the leaked `Arc` reference immediately.
+            unsafe {
+                drop(Arc::from_raw(ref_data as *const TrayShared));
+            }
+            return false;
+        }
+
+        self.main_hooked.store(true, Ordering::Release);
+
+        if start_minimized {
+            let cmd = if self.shared.background_enabled.load(Ordering::Acquire) {
+                SW_HIDE
+            } else {
+                SW_SHOWMINNOACTIVE
+            };
+            // SAFETY: `hwnd` is our own valid main window handle on the UI thread.
+            unsafe {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+        }
+        disarm_startup_cloak();
+        set_window_cloaked(hwnd, false);
+        true
+    }
+}
+
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        disarm_startup_cloak();
+        self.shared.force_exit.store(true, Ordering::Release);
+        let raw = self.tray_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: `PostMessageW` is thread-safe for signaling the tray message loop to exit.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_QUIT_WORKER, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn find_own_main_window() -> Option<HWND> {
+    struct Search {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `Search` on the caller's stack for the duration of `EnumWindows`.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut window_pid = 0u32;
+        // SAFETY: `window_pid` is a valid writable `u32`.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut window_pid));
+        }
+        if window_pid != search.pid {
+            return BOOL(1);
+        }
+
+        let mut title = [0u16; 64];
+        // SAFETY: `title` is a valid writable UTF-16 buffer.
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
+        let Ok(title_len) = usize::try_from(title_len) else {
+            return BOOL(1);
+        };
+        if title_len == 0 || String::from_utf16_lossy(&title[..title_len]) != "OpenXiaomiBuds" {
+            return BOOL(1);
+        }
+
+        let mut class = [0u16; 128];
+        // SAFETY: `class` is a valid writable UTF-16 buffer.
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
+        let Ok(class_len) = usize::try_from(class_len) else {
+            return BOOL(1);
+        };
+        if class_len == 0 {
+            return BOOL(1);
+        }
+        let class_name = String::from_utf16_lossy(&class[..class_len]);
+        if class_name == "Microsoft.UI.Windowing.DesktopWindow"
+            || class_name == "WinUIDesktopWin32WindowClass"
+        {
+            search.found = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        pid: std::process::id(),
+        found: HWND::default(),
+    };
+    // SAFETY: `search` lives on the stack for the synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut search as isize));
+    }
+    (!search.found.is_invalid()).then_some(search.found)
+}
+
+unsafe extern "system" fn main_window_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uidsubclass: usize,
+    dwrefdata: usize,
+) -> LRESULT {
+    if dwrefdata != 0 {
+        // SAFETY: `dwrefdata` is an `Arc::into_raw` pointer valid until `WM_NCDESTROY`.
+        let shared = unsafe { &*(dwrefdata as *const TrayShared) };
+        if msg == WM_CLOSE
+            && shared.background_enabled.load(Ordering::Acquire)
+            && !shared.force_exit.load(Ordering::Acquire)
+        {
+            // SAFETY: `hwnd` is our main window; hiding instead of closing keeps background mode alive.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            (shared.on_msg)(AppMessage::EnteredBackground);
+            return LRESULT(0);
+        }
+        if msg == WM_SHOWWINDOW && wparam.0 != 0 {
+            set_window_cloaked(hwnd, false);
+            (shared.on_msg)(AppMessage::EnteredForeground);
+        }
+    }
+
+    if msg == WM_NCDESTROY {
+        // SAFETY: Detach the subclass and reclaim the `Arc<TrayShared>` once as the window dies.
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(main_window_subclass), uidsubclass);
+            if dwrefdata != 0 {
+                drop(Arc::from_raw(dwrefdata as *const TrayShared));
+            }
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+    }
+
+    // SAFETY: Forward all unhandled messages to the next subclass in the chain.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn load_tray_icon(icon_path: Option<&str>) -> (HICON, bool) {
+    if let Some(path) = icon_path {
+        let wide = HSTRING::from(path);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path; `LR_LOADFROMFILE` loads a standalone icon.
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                None,
+                &wide,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+        } && !handle.is_invalid()
+        {
+            return (HICON(handle.0), true);
+        }
+    }
+    // SAFETY: Standard system fallback icon; shared system icons must not be destroyed.
+    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    (fallback, false)
+}
+
+fn notify_icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut tip = [0u16; 128];
+    for (slot, unit) in tip.iter_mut().zip("OpenXiaomiBuds".encode_utf16()) {
+        *slot = unit;
+    }
+    NOTIFYICONDATAW {
+        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: icon,
+        szTip: tip,
+        ..Default::default()
+    }
+}
+
+fn sync_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
+    let want_icon = state.shared.background_enabled.load(Ordering::Acquire);
+    if want_icon && !state.tray_added {
+        let data = notify_icon_data(hwnd, state.icon);
+        // SAFETY: `data.cbSize` is initialized and `hwnd` is a valid window owned by this thread.
+        state.tray_added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool();
+    } else if !want_icon && state.tray_added {
+        remove_tray_icon(hwnd, state);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
+    if state.tray_added {
+        let data = notify_icon_data(hwnd, state.icon);
+        // SAFETY: `data.cbSize` is initialized and `hwnd` owns the registered tray icon.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &raw const data);
+        }
+        state.tray_added = false;
+    }
+}
+
+fn resolve_main_hwnd(shared: &TrayShared) -> Option<HWND> {
+    let raw = shared.main_hwnd.load(Ordering::Acquire);
+    if raw != 0 {
+        return Some(HWND(raw as *mut core::ffi::c_void));
+    }
+    let found = find_own_main_window()?;
+    shared.main_hwnd.store(found.0 as isize, Ordering::Release);
+    Some(found)
+}
+
+fn show_main_window(shared: &TrayShared) {
+    if let Some(main_hwnd) = resolve_main_hwnd(shared) {
+        set_window_cloaked(main_hwnd, false);
+        // SAFETY: `main_hwnd` is our own top-level window handle.
+        unsafe {
+            if IsIconic(main_hwnd).as_bool() {
+                let _ = ShowWindow(main_hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(main_hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(main_hwnd);
+        }
+        (shared.on_msg)(AppMessage::EnteredForeground);
+    }
+}
+
+fn toggle_main_window(shared: &TrayShared) {
+    let Some(main_hwnd) = resolve_main_hwnd(shared) else {
+        return;
+    };
+    // SAFETY: `main_hwnd` is our own top-level window handle.
+    let visible = unsafe { IsWindowVisible(main_hwnd).as_bool() && !IsIconic(main_hwnd).as_bool() };
+    if visible {
+        // SAFETY: Hide the main window to the tray and release the MiWear session.
+        unsafe {
+            let _ = ShowWindow(main_hwnd, SW_HIDE);
+        }
+        (shared.on_msg)(AppMessage::EnteredBackground);
+    } else {
+        show_main_window(shared);
+    }
+}
+
+fn show_context_menu(tray_hwnd: HWND, state: &mut TrayWindowState) {
+    // SAFETY: Creates a temporary Win32 popup menu destroyed before returning.
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    // SAFETY: `menu` is a valid HMENU handle and labels are NUL-terminated UTF-16 literals.
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN, w!("Open"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Quit"));
+    }
+
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid writable `POINT`.
+    unsafe {
+        let _ = GetCursorPos(&raw mut pt);
+        // Per Win32 TrackPopupMenu guidelines, foreground the owner window so clicking outside dismisses the menu.
+        let _ = SetForegroundWindow(tray_hwnd);
+    }
+
+    // SAFETY: `menu` and `tray_hwnd` are valid handles on this thread; `TPM_RETURNCMD` returns the chosen ID.
+    let cmd = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            None,
+            tray_hwnd,
+            None,
+        )
+    };
+    // SAFETY: Destroy the temporary popup menu immediately.
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+
+    let selected = usize::try_from(cmd.0).unwrap_or(0);
+    if selected == IDM_OPEN {
+        show_main_window(&state.shared);
+    } else if selected == IDM_QUIT {
+        remove_tray_icon(tray_hwnd, state);
+        state.shared.force_exit.store(true, Ordering::Release);
+        if let Some(main_hwnd) = resolve_main_hwnd(&state.shared) {
+            // SAFETY: Post `WM_CLOSE` with `force_exit = true` so the main window exits cleanly.
+            unsafe {
+                let _ = PostMessageW(Some(main_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` stores a pointer to `TrayWindowState` for the lifetime of this window.
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
+    if !state_ptr.is_null() {
+        // SAFETY: `state_ptr` is owned exclusively by this single-threaded message loop.
+        let state = unsafe { &mut *state_ptr };
+        if msg == WM_TRAY_ICON {
+            let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
+            if event == WM_LBUTTONUP {
+                toggle_main_window(&state.shared);
+            } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                show_context_menu(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_SYNC_TRAY {
+            sync_tray_icon(hwnd, state);
+            return LRESULT(0);
+        }
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            state.tray_added = false;
+            sync_tray_icon(hwnd, state);
+            return LRESULT(0);
+        }
+        if msg == WM_QUIT_WORKER {
+            remove_tray_icon(hwnd, state);
+            // SAFETY: Destroys our message-only window, leading to `WM_NCDESTROY` -> `PostQuitMessage`.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_NCDESTROY {
+            remove_tray_icon(hwnd, state);
+            // SAFETY: Clear user data and free the boxed `TrayWindowState` once.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let boxed = Box::from_raw(state_ptr);
+                if boxed.owns_icon && !boxed.icon.is_invalid() {
+                    let _ = DestroyIcon(boxed.icon);
+                }
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+    }
+
+    // SAFETY: Default handling for all standard Win32 window messages.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_path: Option<&str>) {
+    let class_name = w!("OpenXiaomiBudsTrayHost");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(tray_wnd_proc),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    // SAFETY: `wc` has a static class name and valid window procedure.
+    unsafe {
+        let _ = RegisterClassW(&raw const wc);
+    }
+
+    // SAFETY: Creates a message-only window owned by this worker thread.
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }) else {
+        return;
+    };
+
+    let (icon, owns_icon) = load_tray_icon(icon_path);
+    // SAFETY: Constant NUL-terminated shell broadcast message name.
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let mut state = Box::new(TrayWindowState {
+        shared,
+        icon,
+        owns_icon,
+        tray_added: false,
+        taskbar_created_msg,
+    });
+    sync_tray_icon(hwnd, &mut state);
+
+    let state_ptr = Box::into_raw(state);
+    // SAFETY: Store `state_ptr` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    }
+    tray_hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
+
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 message loop for this thread's message-only window.
+    unsafe {
+        while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+    tray_hwnd_slot.store(0, Ordering::Release);
+}

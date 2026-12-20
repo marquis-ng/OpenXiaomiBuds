@@ -54,6 +54,9 @@ pub enum WorkerCommand {
         device: PairedDevice,
         generation: u64,
     },
+    Disconnect {
+        generation: u64,
+    },
     SetNoiseMode(NoiseMode),
     SetNoiseLevel {
         mode: NoiseMode,
@@ -189,9 +192,13 @@ impl BluetoothBridge {
     }
 
     pub fn send(&self, cmd: WorkerCommand) {
-        if let WorkerCommand::Connect { generation, .. } = &cmd {
-            self.latest_connect_gen
-                .fetch_max(*generation, Ordering::SeqCst);
+        match &cmd {
+            WorkerCommand::Connect { generation, .. }
+            | WorkerCommand::Disconnect { generation } => {
+                self.latest_connect_gen
+                    .fetch_max(*generation, Ordering::SeqCst);
+            }
+            _ => {}
         }
         let _ = self.cmd_tx.send(cmd);
     }
@@ -329,6 +336,29 @@ async fn run_worker_loop<F>(
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
+                    WorkerCommand::Disconnect { generation } => {
+                        audio::stop_playback();
+                        pending_noise.clear();
+                        pending_eq_preview.clear();
+                        pending_eq_save.clear();
+                        pending_notif_vol.clear();
+                        fit_audio_fallback.clear();
+                        fit_timeout.clear();
+                        ctx.generation = generation;
+                        ctx.active_find_target = None;
+                        if let Some(active) = ctx.active_fit_test.take()
+                            && let Some(s) = ctx.session.as_mut()
+                        {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                s.set_ear_fit_test(active.kind, false),
+                            )
+                            .await;
+                        }
+                        if let Some(s) = ctx.session.take() {
+                            s.close_quiet().await;
+                        }
+                    }
                     WorkerCommand::Shutdown => {
                         audio::stop_playback();
                         fit_audio_fallback.clear();
@@ -969,6 +999,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         | WorkerCommand::FetchDeviceImage { .. }
         | WorkerCommand::StartFitTest { .. }
         | WorkerCommand::CancelFitTest
+        | WorkerCommand::Disconnect { .. }
         | WorkerCommand::Shutdown => {}
     }
 }

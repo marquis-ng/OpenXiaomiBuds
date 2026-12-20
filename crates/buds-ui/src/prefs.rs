@@ -114,6 +114,11 @@ pub struct AppPrefs {
 }
 
 impl AppPrefs {
+    /// Returns `true` when any background feature requires keeping the app alive in the tray.
+    pub fn needs_background(&self) -> bool {
+        self.active_noise_shortcut().is_some() || self.low_battery_notifications
+    }
+
     /// Returns the active global noise-control shortcut if set and valid.
     pub fn active_noise_shortcut(&self) -> Option<ShortcutBinding> {
         self.noise_shortcut.filter(|s| s.is_valid())
