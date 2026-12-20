@@ -752,6 +752,9 @@ pub enum AppMessage {
     HookMainWindow,
     EnteredBackground,
     EnteredForeground,
+    HotkeyCycleNoise,
+    HotkeyRegistrationFailed,
+    BackgroundIdleDisconnect(u64),
 
     // User controls
     SetNoiseMode(NoiseMode),

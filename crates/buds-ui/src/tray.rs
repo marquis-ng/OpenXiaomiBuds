@@ -6,13 +6,14 @@
 //! - Subclasses the main `WinUI` 3 window so `WM_CLOSE` hides to tray instead of exiting when
 //!   background mode is active, and `WM_SHOWWINDOW` notifies the dashboard when restored.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
@@ -27,15 +28,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SW_SHOWMINNOACTIVE, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW,
     ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     UnhookWindowsHookEx, WH_CBT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_LBUTTONUP, WM_NCDESTROY, WM_RBUTTONUP, WM_SHOWWINDOW, WNDCLASSW,
+    WM_HOTKEY, WM_LBUTTONUP, WM_NCDESTROY, WM_RBUTTONUP, WM_SHOWWINDOW, WNDCLASSW,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
+use crate::prefs::ShortcutBinding;
 use crate::state::AppMessage;
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_SYNC_TRAY: u32 = WM_APP + 2;
 const WM_QUIT_WORKER: u32 = WM_APP + 3;
+const WM_SYNC_HOTKEY: u32 = WM_APP + 4;
+const HOTKEY_NOISE_CYCLE_ID: i32 = 1;
 
 const TRAY_ICON_ID: u32 = 1;
 const IDM_OPEN: usize = 1001;
@@ -116,6 +120,7 @@ struct TrayShared {
     background_enabled: AtomicBool,
     force_exit: AtomicBool,
     main_hwnd: AtomicIsize,
+    hotkey: Mutex<Option<ShortcutBinding>>,
     on_msg: Arc<dyn Fn(AppMessage) + Send + Sync>,
 }
 
@@ -124,6 +129,7 @@ struct TrayWindowState {
     icon: HICON,
     owns_icon: bool,
     tray_added: bool,
+    hotkey_registered: bool,
     taskbar_created_msg: u32,
 }
 
@@ -136,7 +142,12 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn spawn<F>(initial_enabled: bool, icon_path: Option<String>, on_msg: F) -> Self
+    pub fn spawn<F>(
+        initial_enabled: bool,
+        initial_hotkey: Option<ShortcutBinding>,
+        icon_path: Option<String>,
+        on_msg: F,
+    ) -> Self
     where
         F: Fn(AppMessage) + Send + Sync + 'static,
     {
@@ -144,6 +155,7 @@ impl TrayController {
             background_enabled: AtomicBool::new(initial_enabled),
             force_exit: AtomicBool::new(false),
             main_hwnd: AtomicIsize::new(0),
+            hotkey: Mutex::new(initial_hotkey),
             on_msg: Arc::new(on_msg),
         });
         let tray_hwnd = Arc::new(AtomicIsize::new(0));
@@ -167,12 +179,23 @@ impl TrayController {
         self.shared
             .background_enabled
             .store(enabled, Ordering::Release);
+        self.post_worker_message(WM_SYNC_TRAY);
+    }
+
+    pub fn set_hotkey(&self, binding: Option<ShortcutBinding>) {
+        if let Ok(mut guard) = self.shared.hotkey.lock() {
+            *guard = binding;
+        }
+        self.post_worker_message(WM_SYNC_HOTKEY);
+    }
+
+    fn post_worker_message(&self, msg: u32) {
         let raw = self.tray_hwnd.load(Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut core::ffi::c_void);
             // SAFETY: `hwnd` is the tray worker's message-only window; `PostMessageW` is thread-safe.
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_SYNC_TRAY, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -393,6 +416,37 @@ fn sync_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
     }
 }
 
+fn unregister_hotkey(hwnd: HWND, state: &mut TrayWindowState) {
+    if state.hotkey_registered {
+        // SAFETY: `hwnd` owns the registered hotkey ID on this thread.
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_NOISE_CYCLE_ID);
+        }
+        state.hotkey_registered = false;
+    }
+}
+
+fn sync_hotkey(hwnd: HWND, state: &mut TrayWindowState) {
+    unregister_hotkey(hwnd, state);
+    let binding = state.shared.hotkey.lock().ok().and_then(|g| *g);
+    if let Some(shortcut) = binding.filter(|s| s.is_valid()) {
+        // SAFETY: `hwnd` is owned by this thread; modifiers and virtual key code are valid Win32 values.
+        let res = unsafe {
+            RegisterHotKey(
+                Some(hwnd),
+                HOTKEY_NOISE_CYCLE_ID,
+                shortcut.win32_modifiers(),
+                shortcut.vk,
+            )
+        };
+        if res.is_ok() {
+            state.hotkey_registered = true;
+        } else {
+            (state.shared.on_msg)(AppMessage::HotkeyRegistrationFailed);
+        }
+    }
+}
+
 fn remove_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
     if state.tray_added {
         let data = notify_icon_data(hwnd, state.icon);
@@ -522,12 +576,21 @@ unsafe extern "system" fn tray_wnd_proc(
             sync_tray_icon(hwnd, state);
             return LRESULT(0);
         }
+        if msg == WM_SYNC_HOTKEY {
+            sync_hotkey(hwnd, state);
+            return LRESULT(0);
+        }
+        if msg == WM_HOTKEY && wparam.0 == usize::try_from(HOTKEY_NOISE_CYCLE_ID).unwrap_or(0) {
+            (state.shared.on_msg)(AppMessage::HotkeyCycleNoise);
+            return LRESULT(0);
+        }
         if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
             state.tray_added = false;
             sync_tray_icon(hwnd, state);
             return LRESULT(0);
         }
         if msg == WM_QUIT_WORKER {
+            unregister_hotkey(hwnd, state);
             remove_tray_icon(hwnd, state);
             // SAFETY: Destroys our message-only window, leading to `WM_NCDESTROY` -> `PostQuitMessage`.
             unsafe {
@@ -536,6 +599,7 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         if msg == WM_NCDESTROY {
+            unregister_hotkey(hwnd, state);
             remove_tray_icon(hwnd, state);
             // SAFETY: Clear user data and free the boxed `TrayWindowState` once.
             unsafe {
@@ -594,9 +658,11 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
         icon,
         owns_icon,
         tray_added: false,
+        hotkey_registered: false,
         taskbar_created_msg,
     });
     sync_tray_icon(hwnd, &mut state);
+    sync_hotkey(hwnd, &mut state);
 
     let state_ptr = Box::into_raw(state);
     // SAFETY: Store `state_ptr` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.

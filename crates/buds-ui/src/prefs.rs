@@ -4,6 +4,9 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+};
 
 use crate::cloud::atomic_write;
 use crate::state::app_data_dir;
@@ -56,6 +59,28 @@ impl ShortcutBinding {
             keys.push(key);
         }
         keys
+    }
+
+    /// Human-readable shortcut summary (e.g. `"Ctrl + Alt + N"`).
+    pub fn label(self) -> String {
+        self.key_labels().join(" + ")
+    }
+
+    pub fn win32_modifiers(self) -> HOT_KEY_MODIFIERS {
+        let mut flags = MOD_NOREPEAT;
+        if self.win {
+            flags |= MOD_WIN;
+        }
+        if self.ctrl {
+            flags |= MOD_CONTROL;
+        }
+        if self.alt {
+            flags |= MOD_ALT;
+        }
+        if self.shift {
+            flags |= MOD_SHIFT;
+        }
+        flags
     }
 }
 

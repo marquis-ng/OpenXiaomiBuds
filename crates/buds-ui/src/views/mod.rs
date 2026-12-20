@@ -47,6 +47,7 @@ use windows_reactor::{
 
 const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
 const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
+const BG_HOTKEY_IDLE_DISCONNECT: Duration = Duration::from_secs(5);
 const AUTO_CONNECT_MIN_BACKOFF_SECS: u64 = 15;
 const AUTO_CONNECT_MAX_BACKOFF_SECS: u64 = 45;
 const APP_ICON_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.ico"));
@@ -563,6 +564,9 @@ pub struct BudsDashboard {
     hook_attempts: u8,
     start_minimized: bool,
     in_background: bool,
+    pending_hotkey_cycles: u8,
+    bg_idle_timer: Option<ComponentTimer>,
+    bg_idle_gen: u64,
     last_noise_drag: Option<Instant>,
     last_eq_drag: Option<Instant>,
     last_notif_vol_drag: Option<Instant>,
@@ -581,6 +585,72 @@ impl BudsDashboard {
     fn sync_tray_background(&self) {
         if let Some(tray) = &self.tray {
             tray.set_background_enabled(self.state.prefs.needs_background());
+            let editing_shortcut =
+                matches!(self.state.pending_dialog, Some(ConfirmDialog::EditShortcut));
+            tray.set_hotkey(if editing_shortcut {
+                None
+            } else {
+                self.state.prefs.active_noise_shortcut()
+            });
+        }
+    }
+
+    fn arm_bg_idle_disconnect(&mut self, ctx: &ComponentContext<Self>) {
+        self.bg_idle_gen = self.bg_idle_gen.wrapping_add(1);
+        let idle_gen = self.bg_idle_gen;
+        self.bg_idle_timer = Some(ctx.set_timeout(
+            BG_HOTKEY_IDLE_DISCONNECT,
+            AppMessage::BackgroundIdleDisconnect(idle_gen),
+        ));
+    }
+
+    fn apply_noise_cycle_steps(&mut self, steps: u8, ctx: &ComponentContext<Self>) {
+        if steps == 0 || !self.state.is_connected() {
+            return;
+        }
+        let mut next = self.state.noise_mode;
+        for _ in 0..(steps % 3).max(1) {
+            next = match next {
+                NoiseMode::Anc => NoiseMode::Transparency,
+                NoiseMode::Transparency => NoiseMode::Off,
+                NoiseMode::Off => NoiseMode::Anc,
+            };
+        }
+        if next != self.state.noise_mode {
+            self.last_noise_drag = None;
+            self.state.noise_mode = next;
+            self.state.commute_mode = CommuteMode::Off;
+            self.send_worker(WorkerCommand::SetNoiseMode(next));
+        }
+        if self.in_background {
+            self.arm_bg_idle_disconnect(ctx);
+        }
+    }
+
+    fn handle_hotkey_cycle_noise(&mut self, ctx: &ComponentContext<Self>) {
+        if self.state.is_connected() {
+            self.apply_noise_cycle_steps(1, ctx);
+            return;
+        }
+        if self.state.is_connecting() {
+            self.pending_hotkey_cycles = self.pending_hotkey_cycles.saturating_add(1).min(3);
+            return;
+        }
+        let target = self
+            .state
+            .paired_devices
+            .iter()
+            .find(|d| d.is_connected)
+            .or_else(|| {
+                self.state
+                    .selected_device_id
+                    .as_deref()
+                    .and_then(|id| self.state.paired_devices.iter().find(|d| d.id == id))
+            })
+            .cloned();
+        if let Some(dev) = target {
+            self.pending_hotkey_cycles = 1;
+            self.connect_device(dev);
         }
     }
 
@@ -589,6 +659,8 @@ impl BudsDashboard {
             return;
         }
         self.in_background = true;
+        self.pending_hotkey_cycles = 0;
+        self.bg_idle_timer = None;
         self.state.find_ringing = None;
         self.state.fit_testing = false;
         self.state.session_generation = self.state.session_generation.wrapping_add(1);
@@ -602,6 +674,7 @@ impl BudsDashboard {
             return;
         }
         self.in_background = false;
+        self.bg_idle_timer = None;
         self.auto_connect_backoff_secs = 0;
         if !self.state.is_connected() && !self.state.is_connecting() {
             self.state.auto_connect_attempted = false;
@@ -837,6 +910,31 @@ impl BudsDashboard {
             }
             AppMessage::EnteredBackground => self.enter_background(),
             AppMessage::EnteredForeground => self.enter_foreground(),
+            AppMessage::HotkeyCycleNoise => self.handle_hotkey_cycle_noise(ctx),
+            AppMessage::HotkeyRegistrationFailed => {
+                let label = self
+                    .state
+                    .prefs
+                    .active_noise_shortcut()
+                    .map_or_else(|| "shortcut".to_string(), ShortcutBinding::label);
+                self.show_banner(
+                    ctx,
+                    BannerSeverity::Warning,
+                    format!(
+                        "Could not register {label} — another app may already be using this shortcut."
+                    ),
+                );
+            }
+            AppMessage::BackgroundIdleDisconnect(idle_gen) => {
+                if idle_gen == self.bg_idle_gen && self.in_background {
+                    self.bg_idle_timer = None;
+                    self.pending_hotkey_cycles = 0;
+                    self.state.session_generation = self.state.session_generation.wrapping_add(1);
+                    let generation = self.state.session_generation;
+                    self.state.status = ConnectionStatus::Disconnected;
+                    self.send_worker(WorkerCommand::Disconnect { generation });
+                }
+            }
             AppMessage::ClearCache => match crate::cloud::clear_cache() {
                 Ok(()) => {
                     self.state.device_visual_cache.clear();
@@ -1725,6 +1823,10 @@ impl BudsDashboard {
                 }
                 if let Some(mode) = anc_mode {
                     self.state.noise_mode = mode;
+                    if self.pending_hotkey_cycles > 0 {
+                        let steps = std::mem::take(&mut self.pending_hotkey_cycles);
+                        self.apply_noise_cycle_steps(steps, ctx);
+                    }
                 }
                 if let Some(edr) = edr_address {
                     self.state.edr_address = Some(edr);
@@ -1740,6 +1842,7 @@ impl BudsDashboard {
                 self.state.noise_mode = mode;
             }
             AppMessage::ConnectUnreachable { generation } if generation == current_gen => {
+                self.pending_hotkey_cycles = 0;
                 self.auto_connect_backoff_secs = (self.auto_connect_backoff_secs
                     + AUTO_CONNECT_MIN_BACKOFF_SECS)
                     .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
@@ -1758,6 +1861,7 @@ impl BudsDashboard {
                 }
             }
             AppMessage::SessionDisconnected { generation, reason } if generation == current_gen => {
+                self.pending_hotkey_cycles = 0;
                 tracing::debug!(%reason, "session disconnected");
                 self.last_noise_drag = None;
                 self.last_eq_drag = None;
@@ -1843,6 +1947,10 @@ impl BudsDashboard {
             }
             AppMessage::InitialProbeCompleted { generation } if generation == current_gen => {
                 self.state.initial_probe_done = true;
+                if self.pending_hotkey_cycles > 0 {
+                    let steps = std::mem::take(&mut self.pending_hotkey_cycles);
+                    self.apply_noise_cycle_steps(steps, ctx);
+                }
             }
             AppMessage::DeviceRenamed { generation, name } => {
                 if generation != current_gen {
@@ -1949,7 +2057,8 @@ impl Component for BudsDashboard {
         let initial_bg = state.prefs.needs_background();
         let in_background = start_minimized && initial_bg;
         let icon_path = window_icon_path().map(ToOwned::to_owned);
-        let tray = TrayController::spawn(initial_bg, icon_path, move |msg| {
+        let initial_hotkey = state.prefs.active_noise_shortcut();
+        let tray = TrayController::spawn(initial_bg, initial_hotkey, icon_path, move |msg| {
             let _ = completion.clone().complete(msg);
         });
         let hook_delay = if start_minimized {
@@ -1982,6 +2091,9 @@ impl Component for BudsDashboard {
             hook_attempts: 0,
             start_minimized,
             in_background,
+            pending_hotkey_cycles: 0,
+            bg_idle_timer: None,
+            bg_idle_gen: 0,
             last_noise_drag: None,
             last_eq_drag: None,
             last_notif_vol_drag: None,
