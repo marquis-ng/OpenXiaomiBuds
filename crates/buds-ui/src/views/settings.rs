@@ -1,4 +1,4 @@
-//! Settings desktop detail page (`DeviceSetMoreFragment` order).
+//! More features desktop detail page (`DeviceSetMoreFragment` order).
 
 use buds_protocol::commands::config_id;
 use buds_protocol::models::{FindTarget, FitQuality, VoiceDetectionMode};
@@ -18,7 +18,7 @@ use crate::state::{AppMessage, AppState};
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> TabBody {
     if !state.is_connected() {
-        return TabBody::Centered(disconnected_empty_state(state, glyphs::SETTINGS));
+        return TabBody::Centered(disconnected_empty_state(state, glyphs::FEATURES));
     }
 
     let mut rows: Vec<KeyedView> = Vec::new();

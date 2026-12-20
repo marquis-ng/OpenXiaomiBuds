@@ -1,6 +1,7 @@
 //! Native Windows 11 `WinUI` 3 views built with `windows-reactor` (`0.101.0`).
 
 mod about;
+mod app_settings;
 mod audio;
 mod gestures;
 mod hero;
@@ -12,6 +13,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::bridge::{BluetoothBridge, SpatialSceneSync, WorkerCommand};
+use crate::prefs::{ShortcutBinding, is_modifier_vk, vk_label};
 use crate::state::{
     ActiveTab, AppMessage, AppState, BannerSeverity, ConfirmDialog, ConnectionStatus,
     DeviceImageState, SavedWindowPlacement, app_data_dir, save_last_device_id, save_ui_prefs,
@@ -35,11 +37,11 @@ use windows_reactor::{
     Border, Brush, Button, ButtonStyle, Component, ComponentContext, ComponentTimer, ContentDialog,
     ContentDialogButton, ContentDialogExt, ContentDialogResult, CornerRadius, EncodedImage,
     FocusEventInfo, FontIcon, FontWeight, Grid, GridLength, HorizontalAlignment, Icon, ImageSource,
-    InfoBar, InfoBarSeverity, Key, KeyedView, ProgressRing, ScrollView,
-    ScrollingContentOrientation, ScrollingScrollBarVisibility, StackPanel, SystemBackdrop,
-    TextAlignment, TextBlock, TextBox, TextWrapping, ThemeBrush, ThemeTransition, Thickness,
-    TitleBar, ToggleSwitch, VerticalAlignment, View, ViewContext, WindowConstraints,
-    WindowPlacement, WindowVisuals, keyed,
+    InfoBar, InfoBarSeverity, InputModifiers, Key, KeyEventInfo, KeyedView, Orientation,
+    ProgressRing, RoutedCallback, ScrollView, ScrollingContentOrientation,
+    ScrollingScrollBarVisibility, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
+    TextWrapping, ThemeBrush, ThemeTransition, Thickness, TitleBar, ToggleSwitch,
+    VerticalAlignment, View, ViewContext, WindowConstraints, WindowPlacement, WindowVisuals, keyed,
 };
 
 const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
@@ -86,6 +88,12 @@ pub(crate) mod glyphs {
     pub const RENAME: &str = "\u{E8AC}";
     pub const SPEAKER: &str = "\u{E767}";
     pub const STOP: &str = "\u{E71A}";
+    pub const FEATURES: &str = "\u{E71D}";
+    pub const STARTUP: &str = "\u{E770}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const KEYBOARD: &str = "\u{E765}";
+    pub const NOTIFICATIONS: &str = "\u{EA8F}";
+    pub const DELETE: &str = "\u{E74D}";
 }
 
 /// Content returned by a detail tab: either a scrollable list of cards or a vertically
@@ -707,6 +715,86 @@ impl BudsDashboard {
                     save_ui_prefs(&self.state.ui_prefs());
                 }
             }
+            AppMessage::SetStartWithWindows(enabled) => {
+                if self.state.prefs.start_with_windows == enabled {
+                    return;
+                }
+                match crate::prefs::sync_start_with_windows(enabled) {
+                    Ok(()) => {
+                        self.state.prefs.start_with_windows = enabled;
+                        self.state.prefs.save();
+                        self.clear_banner();
+                    }
+                    Err(err) => {
+                        self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                        self.show_banner(ctx, BannerSeverity::Error, err);
+                    }
+                }
+            }
+            AppMessage::OpenShortcutDialog => {
+                self.state.shortcut_draft = self.state.prefs.active_noise_shortcut();
+                self.state.shortcut_draft_invalid = false;
+                self.state.pending_dialog = Some(ConfirmDialog::EditShortcut);
+            }
+            AppMessage::ClearShortcutDraft => {
+                self.state.shortcut_draft = None;
+                self.state.shortcut_draft_invalid = false;
+            }
+            AppMessage::ShortcutKeyPressed(info) => {
+                if !matches!(self.state.pending_dialog, Some(ConfirmDialog::EditShortcut)) {
+                    return;
+                }
+                let vk = info.key.0;
+                let mut draft = ShortcutBinding {
+                    win: info.modifiers.contains(InputModifiers::WINDOWS)
+                        || matches!(vk, 0x5B | 0x5C),
+                    ctrl: info.modifiers.contains(InputModifiers::CONTROL)
+                        || matches!(vk, 0x11 | 0xA2 | 0xA3),
+                    alt: info.modifiers.contains(InputModifiers::ALT)
+                        || matches!(vk, 0x12 | 0xA4 | 0xA5),
+                    shift: info.modifiers.contains(InputModifiers::SHIFT)
+                        || matches!(vk, 0x10 | 0xA0 | 0xA1),
+                    vk: if is_modifier_vk(vk) { 0 } else { vk },
+                };
+                if !draft.has_modifier() && matches!(vk, 0x08 | 0x2E) {
+                    self.state.shortcut_draft = None;
+                    self.state.shortcut_draft_invalid = false;
+                } else if is_modifier_vk(vk) {
+                    self.state.shortcut_draft = Some(draft);
+                    self.state.shortcut_draft_invalid = false;
+                } else if vk_label(vk).is_some() {
+                    if draft.has_modifier() {
+                        self.state.shortcut_draft = Some(draft);
+                        self.state.shortcut_draft_invalid = false;
+                    } else {
+                        draft.vk = vk;
+                        self.state.shortcut_draft = Some(draft);
+                        self.state.shortcut_draft_invalid = true;
+                    }
+                }
+            }
+            AppMessage::SetLowBatteryNotifications(enabled) => {
+                if self.state.prefs.low_battery_notifications == enabled {
+                    return;
+                }
+                self.state.prefs.low_battery_notifications = enabled;
+                self.state.prefs.save();
+            }
+            AppMessage::ClearCache => match crate::cloud::clear_cache() {
+                Ok(()) => {
+                    self.state.device_visual_cache.clear();
+                    self.state.cloud_catalog = None;
+                    self.state.catalog_sync_done = false;
+                    self.state.cloud_device = None;
+                    self.state.device_image_url = None;
+                    self.state.device_image = DeviceImageState::Loading;
+                    self.send_worker(WorkerCommand::SyncCatalog);
+                    self.show_banner(ctx, BannerSeverity::Info, "Cached product data cleared.");
+                }
+                Err(err) => {
+                    self.show_banner(ctx, BannerSeverity::Error, err);
+                }
+            },
             AppMessage::DismissBanner => self.clear_banner(),
             AppMessage::AutoDismissBanner(banner_gen) => {
                 if self.state.banner_generation == banner_gen {
@@ -957,11 +1045,31 @@ impl BudsDashboard {
             AppMessage::RenameDraftChanged(draft) => {
                 self.state.rename_draft = draft;
             }
-            AppMessage::DialogClosed(confirmed) => {
+            AppMessage::DialogClosed(result) => {
                 let Some(dialog) = self.state.pending_dialog.take() else {
                     return;
                 };
-                if !confirmed {
+                if matches!(dialog, ConfirmDialog::EditShortcut) {
+                    if result == ContentDialogResult::Primary {
+                        match self.state.shortcut_draft {
+                            None => {
+                                self.state.prefs.noise_shortcut = None;
+                                self.state.prefs.save();
+                                self.clear_banner();
+                            }
+                            Some(binding) if binding.is_valid() => {
+                                self.state.prefs.noise_shortcut = Some(binding);
+                                self.state.prefs.save();
+                                self.clear_banner();
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.state.shortcut_draft = None;
+                    self.state.shortcut_draft_invalid = false;
+                    return;
+                }
+                if result != ContentDialogResult::Primary {
                     if matches!(dialog, ConfirmDialog::RenameDevice) {
                         self.state.rename_draft.clear();
                     }
@@ -984,6 +1092,7 @@ impl BudsDashboard {
                     ConfirmDialog::RenameDevice => {
                         self.submit_rename_device();
                     }
+                    ConfirmDialog::EditShortcut => {}
                 }
             }
             _ => {}
@@ -1871,8 +1980,17 @@ impl Component for BudsDashboard {
             ActiveTab::Noise => ("tab-noise", "Noise control", noise::render(state, ctx)),
             ActiveTab::Sound => ("tab-sound", "Sound", audio::render(state, ctx)),
             ActiveTab::Gestures => ("tab-gestures", "Gestures", gestures::render(state, ctx)),
-            ActiveTab::Settings => ("tab-settings", "Settings", settings::render(state, ctx)),
+            ActiveTab::Settings => (
+                "tab-settings",
+                "More features",
+                settings::render(state, ctx),
+            ),
             ActiveTab::About => ("tab-about", "About earphones", about::render(state)),
+            ActiveTab::AppSettings => (
+                "tab-app-settings",
+                "Settings",
+                app_settings::render(state, ctx),
+            ),
         };
 
         let mut header_items: Vec<KeyedView> = vec![keyed("page-title", page_title(tab_title))];
@@ -1967,9 +2085,7 @@ impl Component for BudsDashboard {
         let mut dialog = ContentDialog::new()
             .is_open(state.pending_dialog.is_some())
             .close_button_text("Cancel")
-            .on_closed(ctx.callback(|res: ContentDialogResult| {
-                AppMessage::DialogClosed(res == ContentDialogResult::Primary)
-            }));
+            .on_closed(ctx.callback(AppMessage::DialogClosed));
         match state.pending_dialog {
             Some(ConfirmDialog::FindEarphones(_)) => {
                 dialog = dialog
@@ -2025,10 +2141,112 @@ impl Component for BudsDashboard {
                     })
                     .content(StackPanel::new().spacing(6.0).children((input, counter)));
             }
+            Some(ConfirmDialog::EditShortcut) => {
+                let current = state.prefs.active_noise_shortcut();
+                let draft_valid = state.shortcut_draft.is_none_or(ShortcutBinding::is_valid);
+                let can_save = draft_valid && state.shortcut_draft != current;
+                let has_draft = state.shortcut_draft.is_some();
+                let key_pills: Vec<View> = state
+                    .shortcut_draft
+                    .map(ShortcutBinding::key_labels)
+                    .filter(|keys| !keys.is_empty())
+                    .map_or_else(
+                        || {
+                            vec![
+                                TextBlock::new()
+                                    .text("Press a shortcut…")
+                                    .font_size(13.0)
+                                    .opacity(0.55)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .into(),
+                            ]
+                        },
+                        |keys| keys.iter().map(|k| app_settings::keycap_pill(k)).collect(),
+                    );
+                let sender = ctx.sender();
+                let pills_row = StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children(key_pills);
+                let mut capture_layers: Vec<View> = vec![pills_row.into()];
+                if has_draft {
+                    capture_layers.push(
+                        Button::new()
+                            .style(ButtonStyle::Subtle)
+                            .width(28.0)
+                            .height(28.0)
+                            .padding(Thickness::uniform(0.0))
+                            .horizontal_alignment(HorizontalAlignment::Right)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .horizontal_content_alignment(HorizontalAlignment::Center)
+                            .vertical_content_alignment(VerticalAlignment::Center)
+                            .content(FontIcon::new().glyph(glyphs::OFF).font_size(11.0))
+                            .on_click(ctx.message(AppMessage::ClearShortcutDraft))
+                            .into(),
+                    );
+                }
+                let capture_box = Border::new()
+                    .min_width(320.0)
+                    .min_height(52.0)
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .background(Brush::Theme(ThemeBrush::CardBackground))
+                    .border_brush(Brush::Theme(if state.shortcut_draft_invalid {
+                        ThemeBrush::SystemCritical
+                    } else {
+                        ThemeBrush::CardStroke
+                    }))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .padding(Thickness::xy(10.0, 8.0))
+                    .is_tab_stop(true)
+                    .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+                        // Let plain Escape close the dialog cleanly.
+                        if info.key.0 == 0x1B && info.modifiers == InputModifiers::NONE {
+                            return false;
+                        }
+                        let _ = sender.send(AppMessage::ShortcutKeyPressed(info));
+                        true
+                    }))
+                    .content(Grid::new().children(capture_layers));
+                let mut body_items: Vec<View> = vec![
+                    TextBlock::new()
+                        .text("Press the keys in shortcut:")
+                        .font_size(13.0)
+                        .opacity(0.8)
+                        .into(),
+                    capture_box.into(),
+                ];
+                if state.shortcut_draft_invalid {
+                    body_items.push(
+                        TextBlock::new()
+                            .text("Only shortcuts that start with Windows key, Ctrl, Alt or Shift are valid.")
+                            .font_size(12.0)
+                            .foreground(Brush::Theme(ThemeBrush::SystemCritical))
+                            .text_wrapping(TextWrapping::WrapWholeWords)
+                            .max_width(320.0)
+                            .into(),
+                    );
+                }
+                dialog = dialog
+                    .title("Cycle noise control")
+                    .primary_button_text("Save")
+                    .is_primary_button_enabled(can_save)
+                    .secondary_button_text("")
+                    .is_secondary_button_enabled(false)
+                    .default_button(if can_save {
+                        ContentDialogButton::Primary
+                    } else {
+                        ContentDialogButton::None
+                    })
+                    .content(StackPanel::new().spacing(10.0).children(body_items));
+            }
             None => {
                 dialog = dialog
                     .title("")
                     .is_primary_button_enabled(false)
+                    .secondary_button_text("")
+                    .is_secondary_button_enabled(false)
                     .default_button(ContentDialogButton::Close);
             }
         }

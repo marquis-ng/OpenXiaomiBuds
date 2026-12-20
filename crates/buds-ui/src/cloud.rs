@@ -132,6 +132,30 @@ pub fn load_cached_catalog() -> Option<ProductCatalog> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Removes cached product catalog, per-device visual metadata, and downloaded images.
+pub fn clear_cache() -> Result<(), String> {
+    let Some(dir) = app_data_dir() else {
+        return Ok(());
+    };
+    for file in [
+        dir.join("product_catalog.json"),
+        dir.join("device_cache.json"),
+    ] {
+        if let Err(err) = std::fs::remove_file(&file)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("Failed to remove {}: {err}", file.display()));
+        }
+    }
+    let images_dir = dir.join("images");
+    if let Err(err) = std::fs::remove_dir_all(&images_dir)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("Failed to clear image cache: {err}"));
+    }
+    Ok(())
+}
+
 /// Persists `catalog` to `%LOCALAPPDATA%\OpenXiaomiBuds\product_catalog.json`.
 pub fn save_cached_catalog(catalog: &ProductCatalog) {
     let Some(path) = catalog_cache_path() else {

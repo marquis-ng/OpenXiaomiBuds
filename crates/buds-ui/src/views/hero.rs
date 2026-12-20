@@ -163,8 +163,8 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
             ctx.message(AppMessage::SelectTab(ActiveTab::Gestures)),
         ),
         nav_item(
-            glyphs::SETTINGS,
-            "Settings",
+            glyphs::FEATURES,
+            "More features",
             state.active_tab == ActiveTab::Settings,
             ctx.message(AppMessage::SelectTab(ActiveTab::Settings)),
         ),
@@ -176,8 +176,24 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
         ),
     ));
 
+    let footer_nav = StackPanel::new()
+        .spacing(8.0)
+        .grid_row(2)
+        .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+        .children((
+            Border::new()
+                .height(1.0)
+                .background(Brush::Theme(ThemeBrush::CardStroke)),
+            nav_item(
+                glyphs::SETTINGS,
+                "Settings",
+                state.active_tab == ActiveTab::AppSettings,
+                ctx.message(AppMessage::SelectTab(ActiveTab::AppSettings)),
+            ),
+        ));
+
     let sidebar_content = Grid::new()
-        .rows([GridLength::Auto, GridLength::STAR])
+        .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
         .children((
             StackPanel::new()
                 .spacing(8.0)
@@ -190,6 +206,7 @@ pub(crate) fn render_sidebar(state: &AppState, ctx: &mut ViewContext<BudsDashboa
                 .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
                 .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
                 .content(nav_rail),
+            footer_nav,
         ));
 
     // Leave background transparent and omit right-edge border so Windows 11 Mica Base flows

@@ -14,9 +14,10 @@ use buds_protocol::models::{
 use buds_transport::{PairedDevice, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
-use windows_reactor::EncodedImage;
+use windows_reactor::{ContentDialogResult, EncodedImage, KeyEventInfo};
 
 use crate::cloud::{CachedDeviceVisual, load_device_cache, save_device_cache};
+use crate::prefs::{AppPrefs, ShortcutBinding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -41,6 +42,7 @@ pub enum ActiveTab {
     Gestures,
     Settings,
     About,
+    AppSettings,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +59,7 @@ pub enum ConfirmDialog {
     FindEarphones(FindTarget),
     ResetCustomEq,
     RenameDevice,
+    EditShortcut,
 }
 
 /// Persisted outer-window placement in physical screen pixels.
@@ -138,6 +141,7 @@ pub struct UiPrefs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppState {
     pub active_tab: ActiveTab,
+    pub prefs: AppPrefs,
     pub saved_window_placement: Option<SavedWindowPlacement>,
     pub paired_devices: Vec<PairedDevice>,
     pub selected_device_id: Option<String>,
@@ -213,6 +217,8 @@ pub struct AppState {
     pub fit_result: Option<(FitQuality, FitQuality)>,
     pub rename_in_flight: bool,
     pub rename_draft: String,
+    pub shortcut_draft: Option<ShortcutBinding>,
+    pub shortcut_draft_invalid: bool,
     pub pending_dialog: Option<ConfirmDialog>,
     pub is_light_theme: bool,
     /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
@@ -222,10 +228,11 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let prefs = load_ui_prefs();
+        let ui_prefs = load_ui_prefs();
         Self {
-            active_tab: prefs.active_tab,
-            saved_window_placement: prefs
+            active_tab: ui_prefs.active_tab,
+            prefs: AppPrefs::load(),
+            saved_window_placement: ui_prefs
                 .window_placement
                 .filter(SavedWindowPlacement::is_valid),
             paired_devices: Vec::new(),
@@ -290,6 +297,8 @@ impl Default for AppState {
             fit_result: None,
             rename_in_flight: false,
             rename_draft: String::new(),
+            shortcut_draft: None,
+            shortcut_draft_invalid: false,
             pending_dialog: None,
             is_light_theme: crate::bridge::detect_is_light_theme(),
             toggle_revert_gen: 0,
@@ -730,6 +739,15 @@ pub enum AppMessage {
     ConnectClicked,
     WindowPlacementChanged(SavedWindowPlacement),
 
+    // App settings
+    SetStartWithWindows(bool),
+    OpenShortcutDialog,
+    ClearShortcutDraft,
+    #[cfg(windows)]
+    ShortcutKeyPressed(KeyEventInfo),
+    SetLowBatteryNotifications(bool),
+    ClearCache,
+
     // User controls
     SetNoiseMode(NoiseMode),
     SetNoiseLevel(u8),
@@ -785,7 +803,8 @@ pub enum AppMessage {
         result: Option<(FitQuality, FitQuality)>,
         message: Option<String>,
     },
-    DialogClosed(bool),
+    #[cfg(windows)]
+    DialogClosed(ContentDialogResult),
 
     // Background worker -> UI events
     CatalogLoaded {
