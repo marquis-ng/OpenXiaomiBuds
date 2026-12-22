@@ -92,6 +92,7 @@ fn focus_existing_window() {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut found as isize));
         if !found.is_invalid() {
+            tray::uncloak_window(found);
             if IsIconic(found).as_bool() {
                 let _ = ShowWindow(found, SW_RESTORE);
             } else {
@@ -103,7 +104,14 @@ fn focus_existing_window() {
 }
 
 #[cfg(windows)]
-fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+enum InstanceLock {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+    Failed(windows_core::Error),
+}
+
+#[cfg(windows)]
+fn acquire_single_instance(start_minimized: bool) -> InstanceLock {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows_core::w;
@@ -118,25 +126,38 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
                 unsafe {
                     let _ = windows::Win32::Foundation::CloseHandle(handle);
                 }
-                focus_existing_window();
-                return None;
+                if !start_minimized {
+                    focus_existing_window();
+                }
+                return InstanceLock::AlreadyRunning;
             }
-            Some(SingleInstanceGuard(handle))
+            InstanceLock::Acquired(SingleInstanceGuard(handle))
         }
         Err(err) => {
             if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
-                focus_existing_window();
-                return None;
+                if !start_minimized {
+                    focus_existing_window();
+                }
+                return InstanceLock::AlreadyRunning;
             }
-            None
+            InstanceLock::Failed(err)
         }
     }
 }
 
 #[cfg(windows)]
 fn main() -> windows_core::Result<()> {
-    let Some(_instance_guard) = acquire_single_instance() else {
-        return Ok(());
+    let start_minimized = std::env::args()
+        .skip(1)
+        .any(|arg| arg.eq_ignore_ascii_case("--minimized"));
+
+    let _instance_guard = match acquire_single_instance(start_minimized) {
+        InstanceLock::Acquired(guard) => Some(guard),
+        InstanceLock::AlreadyRunning => return Ok(()),
+        InstanceLock::Failed(err) => {
+            eprintln!("warning: single-instance mutex failed ({err}); continuing");
+            None
+        }
     };
 
     tracing_subscriber::fmt()
@@ -145,10 +166,6 @@ fn main() -> windows_core::Result<()> {
                 .unwrap_or_else(|_| "buds_ui=info,buds_transport=info".into()),
         )
         .init();
-
-    let start_minimized = std::env::args()
-        .skip(1)
-        .any(|arg| arg.eq_ignore_ascii_case("--minimized"));
 
     if start_minimized {
         tray::arm_startup_cloak();

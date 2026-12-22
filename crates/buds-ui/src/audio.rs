@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::Mutex;
+
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Media::Audio::{
         PlaySoundW, SND_ASYNC, SND_LOOP, SND_MEMORY, SND_NODEFAULT,
@@ -14,9 +16,17 @@ mod imp {
     struct AlignedWav([u8; RAW_WAV_LEN]);
 
     static FIT_TEST_WAV: AlignedWav = AlignedWav(*include_bytes!("../assets/fitness_detect.wav"));
+    /// Serializes `PlaySoundW` start/stop across the UI and Tokio worker threads; `true` once shutting down.
+    static AUDIO_SHUTTING_DOWN: Mutex<bool> = Mutex::new(false);
 
     /// Starts asynchronous playback of the embedded ear-tip fit test audio cue.
     pub fn play_fit_test_cue() -> Result<(), u32> {
+        let guard = AUDIO_SHUTTING_DOWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard {
+            return Err(0);
+        }
         // SAFETY: `FIT_TEST_WAV` is a `'static`, 4-byte-aligned PCM WAV buffer
         // that remains valid for the entire lifetime of the process while
         // `PlaySoundW` streams it asynchronously.
@@ -38,6 +48,22 @@ mod imp {
 
     /// Immediately stops any active `PlaySoundW` playback.
     pub fn stop_playback() {
+        let _guard = AUDIO_SHUTTING_DOWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: Passing `PCWSTR::null()` with `SND_ASYNC` stops any active
+        // asynchronous `PlaySoundW` playback on the current process.
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
+        }
+    }
+
+    /// Stops playback and prevents any racing worker call from restarting it during shutdown.
+    pub fn shutdown_audio() {
+        let mut guard = AUDIO_SHUTTING_DOWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
         // SAFETY: Passing `PCWSTR::null()` with `SND_ASYNC` stops any active
         // asynchronous `PlaySoundW` playback on the current process.
         unsafe {
@@ -53,6 +79,8 @@ mod imp {
     }
 
     pub fn stop_playback() {}
+
+    pub fn shutdown_audio() {}
 }
 
-pub use imp::{play_fit_test_cue, stop_playback};
+pub use imp::{play_fit_test_cue, shutdown_audio, stop_playback};

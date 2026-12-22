@@ -20,9 +20,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HCBT_ACTIVATE,
-    HCBT_CREATEWND, HHOOK, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, IsIconic,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, EnumWindows, GetClassNameW,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    HCBT_ACTIVATE, HCBT_CREATEWND, HHOOK, HICON, IDI_APPLICATION, IMAGE_ICON, IsIconic,
     IsWindowVisible, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadIconW, LoadImageW, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWMINNOACTIVE, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW,
@@ -39,6 +39,8 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_SYNC_TRAY: u32 = WM_APP + 2;
 const WM_QUIT_WORKER: u32 = WM_APP + 3;
 const WM_SYNC_HOTKEY: u32 = WM_APP + 4;
+const WM_MAIN_SHOW: u32 = WM_APP + 5;
+const WM_MAIN_HIDE: u32 = WM_APP + 6;
 const HOTKEY_NOISE_CYCLE_ID: i32 = 1;
 
 const TRAY_ICON_ID: u32 = 1;
@@ -93,6 +95,17 @@ unsafe extern "system" fn startup_cloak_cbt_proc(
 /// Installs a thread-local `WH_CBT` hook on the UI thread so `--minimized` launches cloak
 /// the `WinUI` 3 window via `DWMWA_CLOAK` before its initial activation, preventing a brief
 /// black frame flash prior to `SW_HIDE`.
+pub fn uncloak_window(hwnd: HWND) {
+    set_window_cloaked(hwnd, false);
+}
+
+pub fn disarm_and_uncloak_fallback() {
+    disarm_startup_cloak();
+    if let Some(hwnd) = find_own_main_window() {
+        set_window_cloaked(hwnd, false);
+    }
+}
+
 pub fn arm_startup_cloak() {
     if STARTUP_CBT_HOOK.load(Ordering::Acquire) != 0 {
         return;
@@ -124,6 +137,13 @@ struct TrayShared {
     on_msg: Arc<dyn Fn(AppMessage) + Send + Sync>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuState {
+    Idle,
+    Open,
+    OpenPendingDestroy,
+}
+
 struct TrayWindowState {
     shared: Arc<TrayShared>,
     icon: HICON,
@@ -131,6 +151,7 @@ struct TrayWindowState {
     tray_added: bool,
     hotkey_registered: bool,
     taskbar_created_msg: u32,
+    menu_state: MenuState,
 }
 
 /// Manages the background Win32 tray thread and main-window close-to-tray subclass.
@@ -178,7 +199,7 @@ impl TrayController {
     pub fn set_background_enabled(&self, enabled: bool) {
         self.shared
             .background_enabled
-            .store(enabled, Ordering::Release);
+            .store(enabled, Ordering::SeqCst);
         self.post_worker_message(WM_SYNC_TRAY);
     }
 
@@ -190,7 +211,7 @@ impl TrayController {
     }
 
     fn post_worker_message(&self, msg: u32) {
-        let raw = self.tray_hwnd.load(Ordering::Acquire);
+        let raw = self.tray_hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut core::ffi::c_void);
             // SAFETY: `hwnd` is the tray worker's message-only window; `PostMessageW` is thread-safe.
@@ -249,8 +270,8 @@ impl TrayController {
 impl Drop for TrayController {
     fn drop(&mut self) {
         disarm_startup_cloak();
-        self.shared.force_exit.store(true, Ordering::Release);
-        let raw = self.tray_hwnd.load(Ordering::Acquire);
+        self.shared.force_exit.store(true, Ordering::SeqCst);
+        let raw = self.tray_hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut core::ffi::c_void);
             // SAFETY: `PostMessageW` is thread-safe for signaling the tray message loop to exit.
@@ -344,6 +365,28 @@ unsafe extern "system" fn main_window_subclass(
             (shared.on_msg)(AppMessage::EnteredBackground);
             return LRESULT(0);
         }
+        if msg == WM_MAIN_SHOW {
+            set_window_cloaked(hwnd, false);
+            // SAFETY: Running on the UI thread that owns `hwnd`.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            (shared.on_msg)(AppMessage::EnteredForeground);
+            return LRESULT(0);
+        }
+        if msg == WM_MAIN_HIDE {
+            // SAFETY: Running on the UI thread that owns `hwnd`.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            (shared.on_msg)(AppMessage::EnteredBackground);
+            return LRESULT(0);
+        }
         if msg == WM_SHOWWINDOW && wparam.0 != 0 {
             set_window_cloaked(hwnd, false);
             (shared.on_msg)(AppMessage::EnteredForeground);
@@ -406,7 +449,7 @@ fn notify_icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
 }
 
 fn sync_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
-    let want_icon = state.shared.background_enabled.load(Ordering::Acquire);
+    let want_icon = state.shared.background_enabled.load(Ordering::SeqCst);
     if want_icon && !state.tray_added {
         let data = notify_icon_data(hwnd, state.icon);
         // SAFETY: `data.cbSize` is initialized and `hwnd` is a valid window owned by this thread.
@@ -470,17 +513,11 @@ fn resolve_main_hwnd(shared: &TrayShared) -> Option<HWND> {
 
 fn show_main_window(shared: &TrayShared) {
     if let Some(main_hwnd) = resolve_main_hwnd(shared) {
-        set_window_cloaked(main_hwnd, false);
-        // SAFETY: `main_hwnd` is our own top-level window handle.
+        // SAFETY: Marshal show/restore + `SetForegroundWindow` onto the UI thread via
+        // `PostMessageW` to avoid both cross-thread `ShowWindow` deadlock and focus races.
         unsafe {
-            if IsIconic(main_hwnd).as_bool() {
-                let _ = ShowWindow(main_hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(main_hwnd, SW_SHOW);
-            }
-            let _ = SetForegroundWindow(main_hwnd);
+            let _ = PostMessageW(Some(main_hwnd), WM_MAIN_SHOW, WPARAM(0), LPARAM(0));
         }
-        (shared.on_msg)(AppMessage::EnteredForeground);
     }
 }
 
@@ -491,19 +528,27 @@ fn toggle_main_window(shared: &TrayShared) {
     // SAFETY: `main_hwnd` is our own top-level window handle.
     let visible = unsafe { IsWindowVisible(main_hwnd).as_bool() && !IsIconic(main_hwnd).as_bool() };
     if visible {
-        // SAFETY: Hide the main window to the tray and release the MiWear session.
+        // SAFETY: Marshal hide onto the UI thread via `PostMessageW`.
         unsafe {
-            let _ = ShowWindow(main_hwnd, SW_HIDE);
+            let _ = PostMessageW(Some(main_hwnd), WM_MAIN_HIDE, WPARAM(0), LPARAM(0));
         }
-        (shared.on_msg)(AppMessage::EnteredBackground);
     } else {
         show_main_window(shared);
     }
 }
 
-fn show_context_menu(tray_hwnd: HWND, state: &mut TrayWindowState) {
+fn show_context_menu(tray_hwnd: HWND, shared: &Arc<TrayShared>) {
     // SAFETY: Creates a temporary Win32 popup menu destroyed before returning.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        // SAFETY: Re-fetch `GWLP_USERDATA` on the owning thread to clear `menu_state`.
+        let state_ptr =
+            unsafe { GetWindowLongPtrW(tray_hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
+        if !state_ptr.is_null() {
+            // SAFETY: Single-threaded window procedure owns `state_ptr`.
+            unsafe {
+                (*state_ptr).menu_state = MenuState::Idle;
+            }
+        }
         return;
     };
     // SAFETY: `menu` is a valid HMENU handle and labels are NUL-terminated UTF-16 literals.
@@ -521,6 +566,7 @@ fn show_context_menu(tray_hwnd: HWND, state: &mut TrayWindowState) {
     }
 
     // SAFETY: `menu` and `tray_hwnd` are valid handles on this thread; `TPM_RETURNCMD` returns the chosen ID.
+    // No `&mut TrayWindowState` borrow is held across this nested modal message loop.
     let cmd = unsafe {
         TrackPopupMenu(
             menu,
@@ -538,16 +584,40 @@ fn show_context_menu(tray_hwnd: HWND, state: &mut TrayWindowState) {
     }
 
     let selected = usize::try_from(cmd.0).unwrap_or(0);
+    // Re-fetch `GWLP_USERDATA` after the nested loop unwinds.
+    let state_ptr = unsafe { GetWindowLongPtrW(tray_hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
+    let mut should_destroy = false;
+    if !state_ptr.is_null() {
+        // SAFETY: `state_ptr` is owned exclusively by this single-threaded message loop.
+        let state = unsafe { &mut *state_ptr };
+        let pending_destroy = state.menu_state == MenuState::OpenPendingDestroy;
+        state.menu_state = MenuState::Idle;
+        if selected == IDM_QUIT {
+            remove_tray_icon(tray_hwnd, state);
+        }
+        if pending_destroy {
+            unregister_hotkey(tray_hwnd, state);
+            remove_tray_icon(tray_hwnd, state);
+            should_destroy = true;
+        }
+    }
+
     if selected == IDM_OPEN {
-        show_main_window(&state.shared);
+        show_main_window(shared);
     } else if selected == IDM_QUIT {
-        remove_tray_icon(tray_hwnd, state);
-        state.shared.force_exit.store(true, Ordering::Release);
-        if let Some(main_hwnd) = resolve_main_hwnd(&state.shared) {
+        shared.force_exit.store(true, Ordering::Release);
+        if let Some(main_hwnd) = resolve_main_hwnd(shared) {
             // SAFETY: Post `WM_CLOSE` with `force_exit = true` so the main window exits cleanly.
             unsafe {
                 let _ = PostMessageW(Some(main_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
+        }
+    }
+
+    if should_destroy {
+        // SAFETY: No `&mut TrayWindowState` borrow is held across `DestroyWindow` -> `WM_NCDESTROY`.
+        unsafe {
+            let _ = DestroyWindow(tray_hwnd);
         }
     }
 }
@@ -566,9 +636,16 @@ unsafe extern "system" fn tray_wnd_proc(
         if msg == WM_TRAY_ICON {
             let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
             if event == WM_LBUTTONUP {
-                toggle_main_window(&state.shared);
+                let shared = Arc::clone(&state.shared);
+                toggle_main_window(&shared);
             } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                show_context_menu(hwnd, state);
+                if state.menu_state != MenuState::Idle {
+                    return LRESULT(0);
+                }
+                state.menu_state = MenuState::Open;
+                let shared = Arc::clone(&state.shared);
+                // Drop `&mut TrayWindowState` before entering `TrackPopupMenu`'s nested message loop.
+                show_context_menu(hwnd, &shared);
             }
             return LRESULT(0);
         }
@@ -581,7 +658,8 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         if msg == WM_HOTKEY && wparam.0 == usize::try_from(HOTKEY_NOISE_CYCLE_ID).unwrap_or(0) {
-            (state.shared.on_msg)(AppMessage::HotkeyCycleNoise);
+            let shared = Arc::clone(&state.shared);
+            (shared.on_msg)(AppMessage::HotkeyCycleNoise);
             return LRESULT(0);
         }
         if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
@@ -590,9 +668,19 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         if msg == WM_QUIT_WORKER {
+            if state.menu_state != MenuState::Idle {
+                state.menu_state = MenuState::OpenPendingDestroy;
+                // SAFETY: Dismiss the active popup menu on this thread so `TrackPopupMenu`
+                // unwinds immediately instead of deadlocking `TrayController::drop`.
+                unsafe {
+                    let _ = EndMenu();
+                }
+                return LRESULT(0);
+            }
             unregister_hotkey(hwnd, state);
             remove_tray_icon(hwnd, state);
-            // SAFETY: Destroys our message-only window, leading to `WM_NCDESTROY` -> `PostQuitMessage`.
+            // SAFETY: No `&mut TrayWindowState` borrow is used after this point;
+            // destroys our hidden window, leading to `WM_NCDESTROY` -> `PostQuitMessage`.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -630,7 +718,9 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
         let _ = RegisterClassW(&raw const wc);
     }
 
-    // SAFETY: Creates a message-only window owned by this worker thread.
+    // SAFETY: Creates a hidden top-level window (no `WS_VISIBLE`) owned by this worker thread.
+    // Using `None` instead of `HWND_MESSAGE` ensures `HWND_BROADCAST` `TaskbarCreated` messages
+    // reach this window if `explorer.exe` restarts.
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -641,7 +731,7 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             None,
             None,
@@ -653,28 +743,42 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
     let (icon, owns_icon) = load_tray_icon(icon_path);
     // SAFETY: Constant NUL-terminated shell broadcast message name.
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let mut state = Box::new(TrayWindowState {
+    let shared_for_exit = Arc::clone(&shared);
+    let state = Box::new(TrayWindowState {
         shared,
         icon,
         owns_icon,
         tray_added: false,
         hotkey_registered: false,
         taskbar_created_msg,
+        menu_state: MenuState::Idle,
     });
-    sync_tray_icon(hwnd, &mut state);
-    sync_hotkey(hwnd, &mut state);
-
     let state_ptr = Box::into_raw(state);
     // SAFETY: Store `state_ptr` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
     }
-    tray_hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
+    // Publish `hwnd` before checking `force_exit` and initial sync so `TrayController::drop`
+    // either observes `hwnd` and posts `WM_QUIT_WORKER` or we observe `force_exit` below.
+    tray_hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
+    if shared_for_exit.force_exit.load(Ordering::SeqCst) {
+        // SAFETY: Reclaims `state_ptr` via `WM_NCDESTROY` and posts `WM_QUIT`.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    } else {
+        // SAFETY: `state_ptr` is owned by this thread until `WM_NCDESTROY` runs on the message loop.
+        unsafe {
+            sync_tray_icon(hwnd, &mut *state_ptr);
+            sync_hotkey(hwnd, &mut *state_ptr);
+        }
+    }
 
     let mut msg = MSG::default();
-    // SAFETY: Standard Win32 message loop for this thread's message-only window.
+    // SAFETY: Standard Win32 message loop for this thread's message-only window;
+    // exit on both `0` (WM_QUIT) and `-1` (error).
     unsafe {
-        while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&raw const msg);
             DispatchMessageW(&raw const msg);
         }
