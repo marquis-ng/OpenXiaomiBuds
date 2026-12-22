@@ -28,31 +28,39 @@ impl ProductListEnvelope {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Payload inside `result`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProductListResp {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub last_modify_time: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tw_product_list: Vec<CloudDeviceInfo>,
 }
 
 /// One earbud product entry returned by Xiaomi's catalog API.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CloudDeviceInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub vid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub extra_info: Option<DeviceExtraInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub func_list: Vec<DeviceFunction>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub icon_static: Vec<DeviceStaticImg>,
 }
 
@@ -66,9 +74,9 @@ pub struct DeviceExtraInfo {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DeviceFunction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub func_id: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub group_id: u32,
     #[serde(default)]
     pub extra_data: Option<String>,
@@ -76,15 +84,15 @@ pub struct DeviceFunction {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DeviceStaticImg {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub color: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub icon_url: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct GestureActionExtra {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     click_action: Vec<u8>,
 }
 
@@ -100,9 +108,9 @@ struct NoiseExtra {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SoundEffectEntry {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     fw_version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     effects: Vec<u8>,
 }
 
@@ -110,13 +118,13 @@ struct SoundEffectEntry {
 struct SoundEffectExtra {
     #[serde(default)]
     sound_effect: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     ota_sound_effect: Vec<SoundEffectEntry>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SoundRenderInner {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     scenes: Vec<u8>,
 }
 
@@ -129,9 +137,9 @@ struct SoundRenderExtra {
 /// Cached local representation of Xiaomi's earbud catalog (`%LOCALAPPDATA%\OpenXiaomiBuds\product_catalog.json`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProductCatalog {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub last_modify_time: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub products: Vec<CloudDeviceInfo>,
 }
 
@@ -167,15 +175,14 @@ impl ProductCatalog {
         let mut by_fallback: HashMap<(String, String), usize> = HashMap::new();
         for (idx, p) in self.products.iter().enumerate() {
             if let (Some(v), Some(pid)) = (p.vid_u16(), p.pid_u16()) {
-                by_key.insert((v, pid), idx);
+                by_key.entry((v, pid)).or_insert(idx);
             } else {
-                by_fallback.insert(
-                    (
+                by_fallback
+                    .entry((
                         p.model.trim().to_ascii_lowercase(),
-                        p.name.trim().to_ascii_lowercase(),
-                    ),
-                    idx,
-                );
+                        normalize_product_name(&p.name).to_ascii_lowercase(),
+                    ))
+                    .or_insert(idx);
             }
         }
         for incoming in resp.tw_product_list {
@@ -189,7 +196,7 @@ impl ProductCatalog {
             } else {
                 let key = (
                     incoming.model.trim().to_ascii_lowercase(),
-                    incoming.name.trim().to_ascii_lowercase(),
+                    normalize_product_name(&incoming.name).to_ascii_lowercase(),
                 );
                 if let Some(&existing_idx) = by_fallback.get(&key) {
                     self.products[existing_idx] = incoming;
@@ -287,9 +294,14 @@ impl CloudDeviceInfo {
                 let repaired = raw.replace('\u{FF0C}', ",");
                 if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired) {
                     saw_extra = true;
-                    if parsed.auto_fit == Some(1)
-                        || parsed.auto.as_ref().is_some_and(|v| !v.is_null())
-                    {
+                    let auto_truthy = parsed.auto.as_ref().is_some_and(|v| match v {
+                        serde_json::Value::Bool(b) => *b,
+                        serde_json::Value::Number(n) => n.as_u64() == Some(1),
+                        serde_json::Value::Object(m) => !m.is_empty(),
+                        serde_json::Value::Array(a) => !a.is_empty(),
+                        _ => false,
+                    });
+                    if parsed.auto_fit == Some(1) || auto_truthy {
                         return true;
                     }
                 }
@@ -367,60 +379,66 @@ impl CloudDeviceInfo {
 
     /// Resolves EQ presets declared in `func_id` `2016`/`2006` `extra_data`, applying any
     /// qualifying `ota_sound_effect` override for `fw_version`.
+    fn base_sound_effect_presets(parsed: &SoundEffectExtra) -> Option<Vec<EqPreset>> {
+        let val = parsed.sound_effect.as_ref()?;
+        let ids: Vec<u8> = if let Some(arr) = val.as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect()
+        } else if let Ok(entry) = serde_json::from_value::<SoundEffectEntry>(val.clone()) {
+            entry.effects
+        } else {
+            Vec::new()
+        };
+        let presets: Vec<EqPreset> = ids.into_iter().filter_map(EqPreset::from_u8).collect();
+        (!presets.is_empty()).then_some(presets)
+    }
+
     pub fn eq_presets(&self, fw_version: Option<FirmwareVersion>) -> Option<Vec<EqPreset>> {
         for fid in [2016u32, 2006] {
-            let Some(raw) = self
+            for raw in self
                 .func_list
                 .iter()
-                .find(|f| f.func_id == fid)
-                .and_then(|f| f.extra_data.as_deref())
-            else {
-                continue;
-            };
-            let repaired = raw.replace('\u{FF0C}', ",");
-            let Ok(parsed) = serde_json::from_str::<SoundEffectExtra>(&repaired) else {
-                continue;
-            };
-
-            let mut selected_ids: Option<Vec<u8>> = None;
-            if let Some(fw) = fw_version {
-                let mut best_fw: Option<FirmwareVersion> = None;
-                for ota in &parsed.ota_sound_effect {
-                    if ota.effects.is_empty() {
-                        continue;
-                    }
-                    let req = FirmwareVersion::parse_dotted(&ota.fw_version);
-                    if req.is_none_or(|min_fw| fw >= min_fw)
-                        && best_fw.is_none_or(|prev| req.is_none_or(|r| r >= prev))
-                    {
-                        best_fw = req;
-                        selected_ids = Some(ota.effects.clone());
-                    }
-                }
-            }
-
-            if selected_ids.is_none()
-                && let Some(val) = parsed.sound_effect.as_ref()
+                .filter(|f| f.func_id == fid)
+                .filter_map(|f| f.extra_data.as_deref())
             {
-                if let Some(arr) = val.as_array() {
-                    let ids: Vec<u8> = arr
-                        .iter()
-                        .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
-                        .collect();
-                    if !ids.is_empty() {
-                        selected_ids = Some(ids);
-                    }
-                } else if let Ok(entry) = serde_json::from_value::<SoundEffectEntry>(val.clone())
-                    && !entry.effects.is_empty()
-                {
-                    selected_ids = Some(entry.effects);
-                }
-            }
+                let repaired = raw.replace('\u{FF0C}', ",");
+                let Ok(parsed) = serde_json::from_str::<SoundEffectExtra>(&repaired) else {
+                    continue;
+                };
 
-            if let Some(ids) = selected_ids {
-                let presets: Vec<EqPreset> =
-                    ids.into_iter().filter_map(EqPreset::from_u8).collect();
-                if !presets.is_empty() {
+                let mut selected_presets: Option<Vec<EqPreset>> = None;
+                if let Some(fw) = fw_version {
+                    let mut best_fw: Option<FirmwareVersion> = None;
+                    for ota in &parsed.ota_sound_effect {
+                        let presets: Vec<EqPreset> = ota
+                            .effects
+                            .iter()
+                            .copied()
+                            .filter_map(EqPreset::from_u8)
+                            .collect();
+                        if presets.is_empty() {
+                            continue;
+                        }
+                        let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version) else {
+                            continue;
+                        };
+                        let better = match best_fw {
+                            Some(prev) => fw >= req && req >= prev,
+                            None => fw >= req,
+                        };
+                        if better {
+                            best_fw = Some(req);
+                            selected_presets = Some(presets);
+                        }
+                    }
+                }
+
+                if selected_presets.is_none() {
+                    selected_presets = Self::base_sound_effect_presets(&parsed);
+                }
+
+                if let Some(presets) = selected_presets {
                     return Some(presets);
                 }
             }
@@ -430,20 +448,29 @@ impl CloudDeviceInfo {
 
     /// Resolves supported Scene Rendering modes from `func_id` `2009` `sound_render.scenes`.
     pub fn supported_scenes(&self) -> Option<Vec<SoundScene>> {
-        let raw = self
+        for raw in self
             .func_list
             .iter()
-            .find(|f| f.func_id == 2009)
-            .and_then(|f| f.extra_data.as_deref())?;
-        let repaired = raw.replace('\u{FF0C}', ",");
-        let parsed: SoundRenderExtra = serde_json::from_str(&repaired).ok()?;
-        let scenes: Vec<SoundScene> = parsed
-            .sound_render?
-            .scenes
-            .into_iter()
-            .filter_map(SoundScene::from_u8)
-            .collect();
-        (!scenes.is_empty()).then_some(scenes)
+            .filter(|f| f.func_id == 2009)
+            .filter_map(|f| f.extra_data.as_deref())
+        {
+            let repaired = raw.replace('\u{FF0C}', ",");
+            let Ok(parsed) = serde_json::from_str::<SoundRenderExtra>(&repaired) else {
+                continue;
+            };
+            let Some(render) = parsed.sound_render else {
+                continue;
+            };
+            let scenes: Vec<SoundScene> = render
+                .scenes
+                .into_iter()
+                .filter_map(SoundScene::from_u8)
+                .collect();
+            if !scenes.is_empty() {
+                return Some(scenes);
+            }
+        }
+        None
     }
 
     /// Cloud `func_id` gate for head tracking (`2004`). Returns `None` when `func_list` is empty.
@@ -462,10 +489,20 @@ impl CloudDeviceInfo {
         Some(self.has_function(3002))
     }
 
-    /// Maps an RCSP `config_id` to its cloud `func_id` gate.
+    /// Maps an RCSP `config_id` to its cloud `func_id` gate without a known firmware version.
     ///
     /// Returns `None` if `func_list` is empty or the config is not gated by a specific `func_id`.
     pub fn allows_config(&self, cfg_id: u16) -> Option<bool> {
+        self.allows_config_for_fw(cfg_id, None)
+    }
+
+    /// Maps an RCSP `config_id` to its cloud `func_id` gate, honoring firmware-gated
+    /// `ota_sound_effect` overrides for `CUSTOM_EQ` when `fw_version` is known.
+    pub fn allows_config_for_fw(
+        &self,
+        cfg_id: u16,
+        fw_version: Option<FirmwareVersion>,
+    ) -> Option<bool> {
         if self.func_list.is_empty() {
             return None;
         }
@@ -478,10 +515,20 @@ impl CloudDeviceInfo {
             config_id::SPATIAL_AUDIO | config_id::SPATIAL_AUDIO_CONFIG => self.has_function(2002),
             config_id::EQ_PRESET => self.has_function(2006) || self.has_function(2016),
             config_id::CUSTOM_EQ => {
-                (self.has_function(2006) || self.has_function(2016))
-                    && self
-                        .eq_presets(None)
+                let has_eq_func = self.has_function(2006) || self.has_function(2016);
+                if !has_eq_func {
+                    false
+                } else if fw_version.is_some() {
+                    self.eq_presets(fw_version)
                         .is_none_or(|p| p.contains(&EqPreset::Personalized))
+                } else {
+                    // When firmware is unknown yet, allow Custom EQ if either the base presets
+                    // or any valid OTA override enables `Personalized` (so initial probing doesn't
+                    // skip `0x0013` before `FIRMWARE_VERSIONS` is read).
+                    self.eq_presets(None)
+                        .is_none_or(|p| p.contains(&EqPreset::Personalized))
+                        || self.ota_enables_personalized_eq()
+                }
             }
             config_id::NOTIFICATION_SOUND => self.has_function(2007),
             config_id::ADAPTIVE_SENSE => self.has_function(2008),
@@ -503,6 +550,45 @@ impl CloudDeviceInfo {
         Some(supported)
     }
 
+    fn ota_enables_personalized_eq(&self) -> bool {
+        for fid in [2016u32, 2006] {
+            for raw in self
+                .func_list
+                .iter()
+                .filter(|f| f.func_id == fid)
+                .filter_map(|f| f.extra_data.as_deref())
+            {
+                let repaired = raw.replace('\u{FF0C}', ",");
+                let Ok(parsed) = serde_json::from_str::<SoundEffectExtra>(&repaired) else {
+                    continue;
+                };
+                let mut has_any_valid_ota = false;
+                for ota in &parsed.ota_sound_effect {
+                    if FirmwareVersion::parse_dotted(&ota.fw_version).is_some() {
+                        let presets: Vec<EqPreset> = ota
+                            .effects
+                            .iter()
+                            .copied()
+                            .filter_map(EqPreset::from_u8)
+                            .collect();
+                        if !presets.is_empty() {
+                            has_any_valid_ota = true;
+                            if presets.contains(&EqPreset::Personalized) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                // Match `eq_presets()` precedence: once a usable 2016/2006 entry is found,
+                // do not fall through to a lower-precedence 2006 entry.
+                if has_any_valid_ota || Self::base_sound_effect_presets(&parsed).is_some() {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns the cloud-declared `click_action` codes for `gesture` if present in `func_list`.
     pub fn gesture_allowed_actions(&self, gesture: GestureType) -> Option<Vec<u8>> {
         let func_ids: &[u32] = match gesture {
@@ -513,11 +599,11 @@ impl CloudDeviceInfo {
             GestureType::Swipe => &[4011],
         };
         for &fid in func_ids {
-            if let Some(raw) = self
+            for raw in self
                 .func_list
                 .iter()
-                .find(|f| f.func_id == fid)
-                .and_then(|f| f.extra_data.as_deref())
+                .filter(|f| f.func_id == fid)
+                .filter_map(|f| f.extra_data.as_deref())
             {
                 // Some Xiaomi catalog entries (e.g. Buds 4 Pro) contain a full-width comma `，` in JSON.
                 let repaired = raw.replace('\u{FF0C}', ",");
@@ -770,6 +856,21 @@ mod tests {
                 EqPreset::Personalized,
             ])
         );
+        assert_eq!(ota_dev.allows_config(config_id::CUSTOM_EQ), Some(true));
+        assert_eq!(
+            ota_dev.allows_config_for_fw(
+                config_id::CUSTOM_EQ,
+                Some(FirmwareVersion::parse_dotted("3.0.7.5").unwrap())
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            ota_dev.allows_config_for_fw(
+                config_id::CUSTOM_EQ,
+                Some(FirmwareVersion::parse_dotted("3.0.7.6").unwrap())
+            ),
+            Some(true)
+        );
 
         // Single-gear ANC (no depth selector) and no Custom EQ
         let lite_dev: CloudDeviceInfo = serde_json::from_str(
@@ -781,5 +882,80 @@ mod tests {
         .unwrap();
         assert_eq!(lite_dev.anc_depth_control(), Some(None));
         assert_eq!(lite_dev.allows_config(config_id::CUSTOM_EQ), Some(false));
+    }
+
+    #[test]
+    fn malformed_ota_and_auto_noise_truthiness() {
+        // Malformed/empty ota_sound_effect.fw_version must not override base sound_effect.
+        let malformed_ota_dev: CloudDeviceInfo = serde_json::from_str(
+            r#"{"name":"BadOta","func_list":[
+                {"func_id":1002,"extra_data":"{\"auto\":false,\"tws_gear\":[0,2]}"},
+                {"func_id":2016,"extra_data":"{\"sound_effect\":{\"effects\":[0,1]},\"ota_sound_effect\":[{\"fw_version\":\"\",\"effects\":[14,10]},{\"fw_version\":\"bad\",\"effects\":[14]}]}"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!malformed_ota_dev.supports_auto_noise());
+        assert_eq!(
+            malformed_ota_dev.eq_presets(Some(FirmwareVersion::parse_dotted("1.0.0.0").unwrap())),
+            Some(vec![EqPreset::Balanced, EqPreset::Vocal])
+        );
+
+        let auto_zero_dev: CloudDeviceInfo = serde_json::from_str(
+            r#"{"name":"AutoZero","func_list":[{"func_id":1002,"extra_data":"{\"auto\":0}"}]}"#,
+        )
+        .unwrap();
+        assert!(!auto_zero_dev.supports_auto_noise());
+
+        let auto_obj_dev: CloudDeviceInfo = serde_json::from_str(
+            r#"{"name":"AutoObj","func_list":[{"func_id":1002,"extra_data":"{\"auto\":{\"support\":1}}"}]}"#,
+        )
+        .unwrap();
+        assert!(auto_obj_dev.supports_auto_noise());
+    }
+
+    #[test]
+    fn catalog_null_fields_deserialize_cleanly() {
+        let json = r#"{
+            "vid": "0x038F",
+            "pid": "0x1234",
+            "name": "Test Buds",
+            "func_list": [
+                {
+                    "func_id": 2016,
+                    "group_id": 2,
+                    "extra_data": "{\"sound_effect\":[0,1,2],\"ota_sound_effect\":null}"
+                }
+            ],
+            "icon_static": null
+        }"#;
+        let info: CloudDeviceInfo = serde_json::from_str(json).unwrap();
+        let presets = info.eq_presets(None).unwrap();
+        assert_eq!(presets.len(), 2);
+        assert!(!presets.contains(&EqPreset::Personalized));
+        assert_eq!(
+            info.allows_config_for_fw(config_id::CUSTOM_EQ, None),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn catalog_duplicate_func_id_skips_empty_extra_data() {
+        let info = CloudDeviceInfo {
+            func_list: vec![
+                DeviceFunction {
+                    func_id: 2009,
+                    group_id: 2,
+                    extra_data: None,
+                },
+                DeviceFunction {
+                    func_id: 2009,
+                    group_id: 2,
+                    extra_data: Some(r#"{"sound_render":{"scenes":[1,2]}}"#.into()),
+                },
+            ],
+            ..Default::default()
+        };
+        let scenes = info.supported_scenes().unwrap();
+        assert_eq!(scenes, vec![SoundScene::Standard, SoundScene::Music]);
     }
 }

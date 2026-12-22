@@ -73,6 +73,13 @@ impl DeviceConfigTlv {
                     });
                 }
                 let inner_len = usize::from(u16::from_be_bytes([buf[idx + 3], buf[idx + 4]]));
+                if len != 0
+                    && !(len == u8::MAX && 4 + inner_len >= usize::from(u8::MAX))
+                    && usize::from(len) != 4 + inner_len
+                    && usize::from(len) != 2 + inner_len
+                {
+                    return Err(ProtocolError::InvalidTlvLength(len));
+                }
                 let end = idx + 5 + inner_len;
                 if end > buf.len() {
                     return Err(ProtocolError::TruncatedTlv {
@@ -207,5 +214,15 @@ mod tests {
         assert_eq!(tlvs.len(), 1);
         assert_eq!(tlvs[0].config_id, BIG_DATA_CONFIG_ID);
         assert_eq!(tlvs[0].value, vec![0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn rejects_big_data_0x0034_with_mismatched_outer_len() {
+        // outer_len=0x10 doesn't match sentinel (0x00/0xFF), 2+inner_len (4), or 4+inner_len (6).
+        let raw = [0x10, 0x00, 0x34, 0x00, 0x02, 0xAA, 0xBB];
+        assert!(matches!(
+            DeviceConfigTlv::decode_all(&raw),
+            Err(ProtocolError::InvalidTlvLength(0x10))
+        ));
     }
 }

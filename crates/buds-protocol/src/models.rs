@@ -237,7 +237,9 @@ pub fn anc_level_label(wire: u8) -> String {
         0 => "Balanced".to_string(),
         1 => "Light".to_string(),
         2 => "Deep".to_string(),
-        3 => "Wind".to_string(),
+        3 => "Adaptive".to_string(),
+        4 => "Anti-wind".to_string(),
+        5 => "Deep+".to_string(),
         other => format!("Level {}", usize::from(other) + 1),
     }
 }
@@ -925,15 +927,16 @@ impl VoiceDetectionMode {
         Self::KeepOn,
     ];
 
-    pub const fn from_wire(is_open: bool, seconds: u8) -> Self {
+    pub const fn from_wire(is_open: bool, seconds: u8) -> Option<Self> {
         if !is_open || seconds == 0 {
-            return Self::Off;
+            return Some(Self::Off);
         }
         match seconds {
-            5 => Self::Resume5s,
-            10 => Self::Resume10s,
-            15 => Self::Resume15s,
-            _ => Self::KeepOn,
+            5 => Some(Self::Resume5s),
+            10 => Some(Self::Resume10s),
+            15 => Some(Self::Resume15s),
+            255 => Some(Self::KeepOn),
+            _ => None,
         }
     }
 

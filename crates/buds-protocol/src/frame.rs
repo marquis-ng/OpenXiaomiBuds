@@ -119,9 +119,32 @@ impl RcspFrame {
         }
     }
 
+    /// Fallibly encodes the frame onto the wire, rejecting payloads larger than `MAX_PAYLOAD_LEN`.
+    pub fn try_encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        if self.payload.len() > MAX_PAYLOAD_LEN {
+            return Err(ProtocolError::PayloadTooLarge {
+                len: self.payload.len(),
+                max: MAX_PAYLOAD_LEN,
+            });
+        }
+        let len =
+            u16::try_from(self.payload.len()).map_err(|_| ProtocolError::PayloadTooLarge {
+                len: self.payload.len(),
+                max: MAX_PAYLOAD_LEN,
+            })?;
+        let mut out = Vec::with_capacity(8 + self.payload.len());
+        out.extend_from_slice(&FRAME_MAGIC);
+        out.push(self.flags);
+        out.push(self.opcode);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&self.payload);
+        out.push(FRAME_TERMINATOR);
+        Ok(out)
+    }
+
     /// Encodes the frame onto the wire.
     pub fn encode(&self) -> Vec<u8> {
-        debug_assert!(u16::try_from(self.payload.len()).is_ok());
+        debug_assert!(self.payload.len() <= MAX_PAYLOAD_LEN);
         let len = u16::try_from(self.payload.len()).unwrap_or(u16::MAX);
         let mut out = Vec::with_capacity(8 + self.payload.len());
         out.extend_from_slice(&FRAME_MAGIC);
@@ -189,23 +212,49 @@ impl FrameDecoder {
 
     /// Appends incoming transport bytes and extracts all complete frames.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<RcspFrame>, ProtocolError> {
+        const MAX_SLICE: usize = 8 + MAX_PAYLOAD_LEN;
+        let mut frames = Vec::new();
+        if chunk.is_empty() {
+            self.push_slice(&[], &mut frames);
+        } else {
+            for part in chunk.chunks(MAX_SLICE) {
+                self.push_slice(part, &mut frames);
+            }
+        }
+        Ok(frames)
+    }
+
+    fn push_slice(&mut self, chunk: &[u8], frames: &mut Vec<RcspFrame>) {
         let was_stalled = self
             .pending_since
             .is_some_and(|since| since.elapsed() > FRAME_STALL_TIMEOUT);
         self.buf.extend_from_slice(chunk);
-        // Only abandon a stalled partial frame if a newer FE DC BA magic arrived after it;
-        // never drop byte 0 of a valid frame whose completing chunk simply arrived >5s later.
+        // Only abandon a stalled partial frame if a newer FE DC BA magic arrived after it
+        // AND the leading bytes do not already form a complete, valid frame whose final chunk
+        // merely arrived >5s later (even if its payload contains FE DC BA).
+        let completes_valid_frame = self.buf.len() >= 8 && self.buf[0..3] == FRAME_MAGIC && {
+            let payload_len = usize::from(u16::from_be_bytes([self.buf[5], self.buf[6]]));
+            let total = 7 + payload_len + 1;
+            payload_len <= MAX_PAYLOAD_LEN
+                && self.buf.len() >= total
+                && self.buf[total - 1] == FRAME_TERMINATOR
+        };
         if was_stalled
+            && !completes_valid_frame
             && self.buf.len() >= 6
             && let Some(next_magic) = self.buf[3..].windows(3).position(|w| w == FRAME_MAGIC)
         {
             self.buf.drain(..3 + next_magic);
             self.pending_since = None;
         }
-        let mut frames = Vec::new();
 
         loop {
             if self.buf.len() < 8 {
+                if self.buf.is_empty() {
+                    self.pending_since = None;
+                } else {
+                    self.pending_since.get_or_insert_with(Instant::now);
+                }
                 break;
             }
             if self.buf[0..3] != FRAME_MAGIC {
@@ -217,6 +266,11 @@ impl FrameDecoder {
                 let keep = self.buf.len().min(2);
                 let drop_len = self.buf.len() - keep;
                 self.buf.drain(..drop_len);
+                if self.buf.is_empty() {
+                    self.pending_since = None;
+                } else {
+                    self.pending_since.get_or_insert_with(Instant::now);
+                }
                 break;
             }
 
@@ -242,8 +296,6 @@ impl FrameDecoder {
             self.pending_since = None;
             frames.push(frame);
         }
-
-        Ok(frames)
     }
 }
 
@@ -342,5 +394,21 @@ mod tests {
         let frames2 = dec2.push(&valid).unwrap();
         assert_eq!(frames2.len(), 1);
         assert_eq!(frames2[0].opcode, 0x03);
+    }
+
+    #[test]
+    fn try_encode_rejects_oversized_payload_and_decoder_tracks_short_pending() {
+        let big = RcspFrame::command(0x01, 1, &vec![0u8; MAX_PAYLOAD_LEN + 1], false);
+        assert!(matches!(
+            big.try_encode(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        let mut dec = FrameDecoder::new();
+        assert_eq!(
+            dec.push(&[0xFE, 0xDC, 0xBA, 0x00]).unwrap(),
+            [] as [RcspFrame; 0]
+        );
+        assert!(dec.pending_since.is_some());
     }
 }

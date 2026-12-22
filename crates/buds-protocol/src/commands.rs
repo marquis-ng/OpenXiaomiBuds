@@ -141,6 +141,7 @@ pub const fn is_writable_config(config_id: u16) -> bool {
             | config_id::DOLBY_AUDIO_SPATIAL_MODE
             | config_id::DOLBY_AUDIO_IS_SUPPORTED
             | config_id::NOTIFICATION_VOLUME
+            | config_id::ENHANCED_SOUND
     )
 }
 
@@ -548,6 +549,12 @@ pub fn encode_device_name(name: &str) -> Result<Vec<u8>, ProtocolError> {
             detail: "name cannot be empty",
         });
     }
+    if clean.contains('\0') {
+        return Err(ProtocolError::InvalidValue {
+            field: "device_name",
+            detail: "name cannot contain NUL bytes",
+        });
+    }
     if clean.len() > MAX_DEVICE_NAME_BYTES {
         return Err(ProtocolError::InvalidValue {
             field: "device_name",
@@ -705,9 +712,13 @@ pub fn parse_notification_volume(
         })
     } else {
         let base = prev.unwrap_or_default();
+        let max = base.max.max(1);
+        let min = base.min.min(max);
         Some(NotificationVolume {
-            current: current.clamp(base.min, base.max),
-            ..base
+            current: current.clamp(min, max),
+            recommended: base.recommended.clamp(min, max),
+            max,
+            min,
         })
     }
 }
@@ -716,7 +727,7 @@ pub fn parse_notification_volume(
 pub fn parse_voice_detection(value: &[u8]) -> Option<VoiceDetectionMode> {
     let is_open = *value.first()? != 0;
     let seconds = value.get(1).copied().unwrap_or(0);
-    Some(VoiceDetectionMode::from_wire(is_open, seconds))
+    VoiceDetectionMode::from_wire(is_open, seconds)
 }
 
 /// Encodes `0x0028` (`DEVICE_TIME` / `DeviceConfigTime`): 4-byte big-endian Unix timestamp.
@@ -1110,5 +1121,26 @@ mod tests {
         assert!(encode_device_name("   ").is_err());
         assert!(encode_device_name(&"a".repeat(MAX_DEVICE_NAME_BYTES)).is_ok());
         assert!(encode_device_name(&"a".repeat(MAX_DEVICE_NAME_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn enhanced_sound_is_writable_and_notification_volume_normalizes_inverted_prev() {
+        assert!(is_writable_config(config_id::ENHANCED_SOUND));
+        let bad_prev = NotificationVolume {
+            current: 5,
+            recommended: 10,
+            max: 0,
+            min: 8,
+        };
+        let parsed = parse_notification_volume(&[3], Some(bad_prev)).unwrap();
+        assert_eq!(parsed.max, 1);
+        assert_eq!(parsed.min, 1);
+        assert_eq!(parsed.current, 1);
+        assert_eq!(parsed.recommended, 1);
+    }
+
+    #[test]
+    fn encode_device_name_rejects_embedded_nul() {
+        assert!(encode_device_name("Buds\0Pro").is_err());
     }
 }
