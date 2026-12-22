@@ -35,6 +35,8 @@ pub struct PairedDevice {
     pub ble_id: Option<String>,
     pub ble_address: Option<u64>,
     pub edr_address: Option<u64>,
+    /// Windows `System.Devices.Aep.ContainerId` GUID (as big-endian `u128`) for matching audio endpoints.
+    pub container_id: Option<u128>,
     /// Whether Windows currently reports the BLE or Classic endpoint as connected.
     pub is_connected: bool,
 }

@@ -723,6 +723,32 @@ impl BudsDashboard {
     }
 
     fn handle_hotkey_cycle_noise(&mut self, ctx: &ComponentContext<Self>) {
+        let connected_count = self
+            .state
+            .paired_devices
+            .iter()
+            .filter(|d| d.is_connected)
+            .count();
+        let active_audio_target = if connected_count >= 2 {
+            crate::audio::default_audio_output_container_id().and_then(|cid| {
+                self.state
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.is_connected && d.container_id == Some(cid))
+            })
+        } else {
+            None
+        };
+        if let Some(active) = active_audio_target
+            && self.state.selected_device_id.as_deref() != Some(active.id.as_str())
+        {
+            let dev = active.clone();
+            self.cancel_connect_retry();
+            self.bg_battery_peek = false;
+            self.pending_hotkey_cycles = 1;
+            self.connect_device(dev);
+            return;
+        }
         if self.state.is_connected() {
             if self.can_switch_noise_mode() {
                 self.apply_noise_cycle_steps(1, ctx);
@@ -737,11 +763,15 @@ impl BudsDashboard {
             self.pending_hotkey_cycles = self.pending_hotkey_cycles.saturating_add(1).min(3);
             return;
         }
-        let target = self
-            .state
-            .paired_devices
-            .iter()
-            .find(|d| d.is_connected)
+        let selected_connected = self.state.selected_device_id.as_deref().and_then(|id| {
+            self.state
+                .paired_devices
+                .iter()
+                .find(|d| d.id == id && d.is_connected)
+        });
+        let target = active_audio_target
+            .or(selected_connected)
+            .or_else(|| self.state.paired_devices.iter().find(|d| d.is_connected))
             .or_else(|| {
                 self.state
                     .selected_device_id
@@ -751,6 +781,7 @@ impl BudsDashboard {
             .cloned();
         if let Some(dev) = target {
             self.cancel_connect_retry();
+            self.bg_battery_peek = false;
             self.pending_hotkey_cycles = 1;
             self.connect_device(dev);
         }

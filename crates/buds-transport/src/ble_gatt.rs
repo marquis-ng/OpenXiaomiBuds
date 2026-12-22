@@ -172,6 +172,7 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                     .ok()
                     .and_then(|props| lookup_bool(&props, h!("System.Devices.Aep.IsConnected")))
                     .unwrap_or(false);
+                let valid_container = container_id.filter(|g| *g != GUID::zeroed());
                 entries.push((
                     PairedDevice {
                         id: id.clone(),
@@ -179,9 +180,10 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                         ble_id: Some(id),
                         ble_address,
                         edr_address: None,
+                        container_id: valid_container.as_ref().map(GUID::to_u128),
                         is_connected,
                     },
-                    container_id.filter(|g| *g != GUID::zeroed()),
+                    valid_container,
                 ));
             }
         }
@@ -245,6 +247,9 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                     if cid.is_none() {
                         *cid = valid_container;
                     }
+                    if existing.container_id.is_none() {
+                        existing.container_id = valid_container.as_ref().map(GUID::to_u128);
+                    }
                 } else {
                     entries.push((
                         PairedDevice {
@@ -253,6 +258,7 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                             ble_id: None,
                             ble_address: None,
                             edr_address,
+                            container_id: valid_container.as_ref().map(GUID::to_u128),
                             is_connected,
                         },
                         None,
