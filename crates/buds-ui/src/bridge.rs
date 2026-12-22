@@ -33,6 +33,8 @@ const EQ_SAVE_DEBOUNCE: Duration = Duration::from_millis(650);
 const NOTIF_VOL_DEBOUNCE: Duration = Duration::from_millis(180);
 const FIT_TEST_AUDIO_FALLBACK_DELAY: Duration = Duration::from_millis(1200);
 const FIT_TEST_TIMEOUT: Duration = Duration::from_millis(10500);
+const POST_NOTIFY_SYNC_TIMEOUT_MS: u64 = 300;
+const FIT_TEST_STOP_TIMEOUT_MS: u64 = 200;
 
 /// How `0x0036` (`SCENE_RENDERING`) should be synchronized alongside a `0x001D` spatial write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +211,7 @@ impl Drop for BluetoothBridge {
     fn drop(&mut self) {
         // Signal the worker to stop any active ringing and close Bluetooth handles quietly,
         // waiting briefly (bounded) so stop packets flush without risking a UI-thread hang.
-        audio::stop_playback();
+        audio::shutdown_audio();
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(done_rx) = self.shutdown_done_rx.take() {
             let _ = done_rx.recv_timeout(Duration::from_millis(700));
@@ -327,11 +329,28 @@ async fn run_worker_loop<F>(
                     .await;
                 }
                 if let Some(s) = ctx.session.as_mut() {
-                    if sync_noise {
-                        read_and_emit(s, ctx.generation, config_id::NOISE_LEVEL, &*on_msg).await;
+                    if sync_noise && cmd_rx.is_empty() {
+                        read_and_emit_with_timeout(
+                            s,
+                            ctx.generation,
+                            config_id::NOISE_LEVEL,
+                            POST_NOTIFY_SYNC_TIMEOUT_MS,
+                            &*on_msg,
+                        )
+                        .await;
                     }
-                    if sync_commute && s.is_config_verified(config_id::COMMUTING_IMMERSE) {
-                        read_and_emit(s, ctx.generation, config_id::COMMUTING_IMMERSE, &*on_msg).await;
+                    if sync_commute
+                        && cmd_rx.is_empty()
+                        && s.is_config_verified(config_id::COMMUTING_IMMERSE)
+                    {
+                        read_and_emit_with_timeout(
+                            s,
+                            ctx.generation,
+                            config_id::COMMUTING_IMMERSE,
+                            POST_NOTIFY_SYNC_TIMEOUT_MS,
+                            &*on_msg,
+                        )
+                        .await;
                     }
                 }
             }
@@ -350,15 +369,18 @@ async fn run_worker_loop<F>(
                         if let Some(active) = ctx.active_fit_test.take()
                             && let Some(s) = ctx.session.as_mut()
                         {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(200),
-                                s.set_ear_fit_test(active.kind, false),
-                            )
-                            .await;
+                            let _ = s
+                                .set_ear_fit_test_with_timeout(
+                                    active.kind,
+                                    false,
+                                    FIT_TEST_STOP_TIMEOUT_MS,
+                                )
+                                .await;
                         }
                         if let Some(s) = ctx.session.take() {
                             s.close_quiet().await;
                         }
+                        reset_event_channel(&mut ctx);
                     }
                     WorkerCommand::Shutdown => {
                         audio::stop_playback();
@@ -367,11 +389,13 @@ async fn run_worker_loop<F>(
                         if let Some(active) = ctx.active_fit_test.take()
                             && let Some(s) = ctx.session.as_mut()
                         {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(200),
-                                s.set_ear_fit_test(active.kind, false),
-                            )
-                            .await;
+                            let _ = s
+                                .set_ear_fit_test_with_timeout(
+                                    active.kind,
+                                    false,
+                                    FIT_TEST_STOP_TIMEOUT_MS,
+                                )
+                                .await;
                         }
                         if let Some(s) = ctx.session.take() {
                             s.close_quiet().await;
@@ -586,6 +610,7 @@ async fn run_worker_loop<F>(
                     pending_notif_vol.clear();
                     fit_audio_fallback.clear();
                     fit_timeout.clear();
+                    reset_event_channel(&mut ctx);
                     on_msg(AppMessage::SessionDisconnected {
                         generation: ctx.generation,
                         reason: err.to_string(),
@@ -598,6 +623,25 @@ async fn run_worker_loop<F>(
                 }
                 break;
             }
+        }
+        if ctx.session.as_ref().is_some_and(BudsSession::is_closed) {
+            audio::stop_playback();
+            pending_noise.clear();
+            pending_eq_preview.clear();
+            pending_eq_save.clear();
+            pending_notif_vol.clear();
+            fit_audio_fallback.clear();
+            fit_timeout.clear();
+            ctx.active_find_target = None;
+            ctx.active_fit_test = None;
+            if let Some(s) = ctx.session.take() {
+                s.close_quiet().await;
+            }
+            reset_event_channel(&mut ctx);
+            on_msg(AppMessage::SessionDisconnected {
+                generation: ctx.generation,
+                reason: "transport closed".to_string(),
+            });
         }
     }
 }
@@ -652,7 +696,31 @@ async fn read_and_emit<F: Fn(AppMessage)>(
     id: u16,
     on_msg: &F,
 ) {
-    match session.read_configs(&[id]).await {
+    emit_read_result(id, generation, session.read_configs(&[id]).await, on_msg);
+}
+
+async fn read_and_emit_with_timeout<F: Fn(AppMessage)>(
+    session: &mut BudsSession,
+    generation: u64,
+    id: u16,
+    timeout_ms: u64,
+    on_msg: &F,
+) {
+    emit_read_result(
+        id,
+        generation,
+        session.read_configs_with_timeout(&[id], timeout_ms).await,
+        on_msg,
+    );
+}
+
+fn emit_read_result<F: Fn(AppMessage)>(
+    id: u16,
+    generation: u64,
+    res: Result<Vec<buds_protocol::tlv::DeviceConfigTlv>, buds_transport::TransportError>,
+    on_msg: &F,
+) {
+    match res {
         Ok(tlvs) => {
             for tlv in tlvs {
                 on_msg(AppMessage::ConfigUpdated {
@@ -687,6 +755,17 @@ async fn read_run_info_and_emit<F: Fn(AppMessage)>(
     }
 }
 
+fn reset_event_channel(ctx: &mut WorkerCtx) {
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+    ctx.evt_tx = evt_tx;
+    ctx.evt_rx = evt_rx;
+}
+
+async fn abort_stale_session(ctx: &mut WorkerCtx, session: BudsSession) {
+    session.close_quiet().await;
+    reset_event_channel(ctx);
+}
+
 #[allow(clippy::too_many_lines)]
 async fn connect_and_probe<F: Fn(AppMessage)>(
     device: &PairedDevice,
@@ -700,20 +779,19 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
     if let Some(active) = ctx.active_fit_test.take()
         && let Some(prev) = ctx.session.as_mut()
     {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            prev.set_ear_fit_test(active.kind, false),
-        )
-        .await;
+        let _ = prev
+            .set_ear_fit_test_with_timeout(active.kind, false, FIT_TEST_STOP_TIMEOUT_MS)
+            .await;
     }
     if let Some(prev) = ctx.session.take() {
         prev.close_quiet().await;
         drain_session_events(prev_gen, &mut ctx.evt_rx, on_msg);
     }
+    reset_event_channel(ctx);
     match BudsSession::connect_device(device, ctx.evt_tx.clone()).await {
         Ok((mut s, info)) => {
             if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
-                s.close_quiet().await;
+                abort_stale_session(ctx, s).await;
                 return;
             }
             drain_session_events(generation, &mut ctx.evt_rx, on_msg);
@@ -769,13 +847,17 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             ];
             for id in probe_ids {
                 if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
-                    s.close_quiet().await;
+                    abort_stale_session(ctx, s).await;
                     return;
                 }
                 if cloud_device.as_ref().and_then(|d| d.allows_config(id)) == Some(false) {
                     continue;
                 }
                 read_and_emit(&mut s, generation, id, on_msg).await;
+            }
+            if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
+                abort_stale_session(ctx, s).await;
+                return;
             }
             if !s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG)
                 && cloud_device
@@ -784,6 +866,10 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                     != Some(false)
             {
                 read_and_emit(&mut s, generation, config_id::SPATIAL_AUDIO, on_msg).await;
+            }
+            if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
+                abort_stale_session(ctx, s).await;
+                return;
             }
             // Send Dolby support handshake (0x0076) on connect for Dolby-capable models
             // (cloud func_id 2020, or live RCSP verification of 0x0068 when offline).
@@ -801,10 +887,18 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                     on_msg,
                 )
                 .await;
+                if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
+                    abort_stale_session(ctx, s).await;
+                    return;
+                }
                 if s.is_config_verified(config_id::DOLBY_AUDIO_IS_SUPPORTED) {
                     let _ = s
                         .write_verified_config(config_id::DOLBY_AUDIO_IS_SUPPORTED, vec![0x01])
                         .await;
+                    if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
+                        abort_stale_session(ctx, s).await;
+                        return;
+                    }
                     read_and_emit(
                         &mut s,
                         generation,
@@ -813,6 +907,10 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                     )
                     .await;
                 }
+            }
+            if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
+                abort_stale_session(ctx, s).await;
+                return;
             }
             on_msg(AppMessage::InitialProbeCompleted { generation });
             drain_session_events(generation, &mut ctx.evt_rx, on_msg);
@@ -1336,8 +1434,8 @@ async fn apply_find_device<F: Fn(AppMessage)>(
         // Stop any currently ringing target before switching to a different target.
         if let (Some(prev), Some(next)) = (ctx.active_find_target, target)
             && prev != next
+            && s.set_find_device(false, prev).await.is_ok()
         {
-            let _ = s.set_find_device(false, prev).await;
             ctx.active_find_target = None;
         }
         let (ringing, t) = match target {
