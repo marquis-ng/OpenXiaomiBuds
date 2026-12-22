@@ -1,5 +1,6 @@
-//! Passive `WinRT` `BluetoothLEAdvertisementWatcher` for Xiaomi Fast Connect `0xFD2D`
-//! (AD type `0x16`, `[0x2D, 0xFD]` prefix).
+//! Passive `WinRT` `BluetoothLEAdvertisementWatcher` for Xiaomi Fast Connect adverts:
+//! - AD type `0x16` Service Data (`0xFD2D`, `[0x2D, 0xFD]` prefix)
+//! - AD type `0xFF` Manufacturer Specific Data (`[0xFF, 0xFF, 0x16, 0x01]` prefix)
 //!
 //! Runs on a dedicated MTA thread (`windows_core::init_mta()`) so it never interferes
 //! with the `WinUI` 3 STA UI thread, and automatically re-arms after Sleep/Wake or
@@ -103,6 +104,32 @@ impl PassiveAdvertWatcher {
                             if bytes[0] == 0x2D
                                 && bytes[1] == 0xFD
                                 && let Ok(parsed) = FastConnectAdvert::parse(&bytes)
+                            {
+                                let _ = tx.send(AdvertEvent {
+                                    ble_address,
+                                    rssi_dbm,
+                                    advert: parsed,
+                                });
+                            }
+                        }
+
+                        let mfg_sections = adv.GetSectionsByType(0xFF)?;
+
+                        for section in mfg_sections {
+                            let buffer = section.Data()?;
+                            let reader = DataReader::FromBuffer(&buffer)?;
+                            let len = reader.UnconsumedBufferLength()? as usize;
+                            if len < 26 {
+                                continue;
+                            }
+                            let mut bytes = vec![0u8; len];
+                            reader.ReadBytes(&mut bytes)?;
+                            if bytes[0] == 0xFF
+                                && bytes[1] == 0xFF
+                                && bytes[2] == 0x16
+                                && bytes[3] == 0x01
+                                && let Ok(parsed) =
+                                    FastConnectAdvert::parse_manufacturer_data(&bytes)
                             {
                                 let _ = tx.send(AdvertEvent {
                                     ble_address,

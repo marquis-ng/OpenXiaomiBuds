@@ -836,6 +836,7 @@ pub enum AppMessage {
     },
     PassiveAdvertSeen {
         ble_address: u64,
+        edr_address: Option<u64>,
         vendor_id: u16,
         product_id: u16,
         battery: BatterySnapshot,

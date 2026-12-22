@@ -140,6 +140,7 @@ impl BluetoothBridge {
                                 while let Some(adv) = adv_rx.recv().await {
                                     on_adv_bg(AppMessage::PassiveAdvertSeen {
                                         ble_address: adv.ble_address,
+                                        edr_address: adv.advert.edr_address,
                                         vendor_id: adv.advert.vendor_id,
                                         product_id: adv.advert.product_id,
                                         battery: adv.advert.battery,

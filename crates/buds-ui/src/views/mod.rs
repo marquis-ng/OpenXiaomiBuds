@@ -1752,6 +1752,7 @@ impl BudsDashboard {
             }
             AppMessage::PassiveAdvertSeen {
                 ble_address,
+                edr_address,
                 vendor_id,
                 product_id,
                 battery,
@@ -1761,7 +1762,11 @@ impl BudsDashboard {
                     .paired_devices
                     .iter()
                     .find(|d| {
-                        d.ble_address == Some(ble_address) || d.edr_address == Some(ble_address)
+                        d.ble_address == Some(ble_address)
+                            || d.edr_address == Some(ble_address)
+                            || edr_address.is_some_and(|edr| {
+                                d.edr_address == Some(edr) || d.ble_address == Some(edr)
+                            })
                     })
                     .map(|d| (d.id.clone(), d.name.clone()))
                     .or_else(|| {
