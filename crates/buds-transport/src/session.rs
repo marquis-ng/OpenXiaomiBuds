@@ -76,11 +76,18 @@ enum SessionLink {
 }
 
 impl SessionLink {
-    fn write_with_timeout(&self, data: &[u8], timeout: Duration) -> Result<(), TransportError> {
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), TransportError> {
         tokio::task::block_in_place(|| match self {
             Self::Ble(link) => link.write_with_timeout(data, timeout),
             Self::Spp(link) => link.write_with_timeout(data, timeout),
         })
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Ble(link) => link.is_closed(),
+            Self::Spp(link) => link.is_closed(),
+        }
     }
 
     fn close(self) {
@@ -97,7 +104,7 @@ pub struct BudsSession {
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     decoder: FrameDecoder,
     verified_configs: HashSet<u16>,
-    active_find_target: Option<FindTarget>,
+    active_find_mask: u8,
     events_tx: mpsc::UnboundedSender<SessionEvent>,
 }
 
@@ -278,11 +285,14 @@ impl BudsSession {
             rx,
             decoder,
             verified_configs: HashSet::new(),
-            active_find_target: None,
+            active_find_mask: 0,
             events_tx,
         };
         for frame in initial_frames {
-            session.handle_unsolicited(&frame);
+            if let Err(err) = session.handle_unsolicited(&frame) {
+                session.close_quiet().await;
+                return Err(err);
+            }
         }
 
         let target_info = match session.read_target_info().await {
@@ -309,7 +319,7 @@ impl BudsSession {
         let connect_fut = tokio::task::spawn_blocking(move || {
             SppSessionLink::connect(edr_addr, SPP_CONNECT_TIMEOUT)
         });
-        let (link, mut rx) = tokio::time::timeout(SPP_CONNECT_TIMEOUT, connect_fut)
+        let (mut link, mut rx) = tokio::time::timeout(SPP_CONNECT_TIMEOUT, connect_fut)
             .await
             .map_err(|_| {
                 TransportError::Timeout(
@@ -341,6 +351,7 @@ impl BudsSession {
         let mut stage_deadline = now + SPP_AUTH_RESULT_TIMEOUT;
         let mut authenticated = false;
         let mut auth_err: Option<TransportError> = None;
+        let mut trailing_frames: Vec<RcspFrame> = Vec::new();
 
         loop {
             let now = tokio::time::Instant::now();
@@ -360,7 +371,8 @@ impl BudsSession {
                             break;
                         }
                     };
-                    for frame in frames {
+                    let mut frame_iter = frames.into_iter();
+                    while let Some(frame) = frame_iter.next() {
                         match auth.on_frame(&frame) {
                             Ok(SppAuthAction::SendFrame(reply)) => {
                                 let encoded = reply.encode();
@@ -422,6 +434,7 @@ impl BudsSession {
                                     });
                                 }
                                 authenticated = true;
+                                trailing_frames.extend(frame_iter);
                                 break;
                             }
                             Err(err) => {
@@ -449,6 +462,7 @@ impl BudsSession {
                             // before reporting a timeout error.
                             cmd.resends += 1;
                             cmd.sent_at = now;
+                            stage_deadline = now + cmd.timeout;
                             tracing::warn!(
                                 opcode = format_args!("{:#04x}", cmd.opcode),
                                 resend = cmd.resends,
@@ -494,9 +508,18 @@ impl BudsSession {
             rx,
             decoder,
             verified_configs: HashSet::new(),
-            active_find_target: None,
+            active_find_mask: 0,
             events_tx,
         };
+
+        for frame in trailing_frames {
+            if frame.is_command()
+                && let Err(err) = session.handle_unsolicited(&frame)
+            {
+                session.close_quiet().await;
+                return Err(err);
+            }
+        }
 
         let target_info = match session.read_target_info().await {
             Ok(info) => info,
@@ -540,6 +563,11 @@ impl BudsSession {
         .await
     }
 
+    /// Returns `true` if the underlying transport link has been poisoned or closed.
+    pub fn is_closed(&self) -> bool {
+        self.link.is_closed()
+    }
+
     async fn exchange_inner(
         &mut self,
         frame: RcspFrame,
@@ -548,7 +576,7 @@ impl BudsSession {
     ) -> Result<RcspFrame, TransportError> {
         let expected_opcode = frame.opcode;
         let expected_seq = frame.command_sequence();
-        let encoded = frame.encode();
+        let encoded = frame.try_encode()?;
 
         for resend in 0..=max_resends {
             if resend > 0 {
@@ -576,7 +604,7 @@ impl BudsSession {
                 let mut matched: Option<Result<RcspFrame, TransportError>> = None;
                 for incoming in self.decoder.push(&chunk)? {
                     if incoming.is_command() {
-                        self.handle_unsolicited(&incoming);
+                        self.handle_unsolicited(&incoming)?;
                         continue;
                     }
                     if matched.is_none()
@@ -604,15 +632,21 @@ impl BudsSession {
         Err(TransportError::Timeout(effective_ms))
     }
 
-    fn handle_unsolicited(&mut self, frame: &RcspFrame) {
+    fn handle_unsolicited(&mut self, frame: &RcspFrame) -> Result<(), TransportError> {
+        let mut ack_err: Option<TransportError> = None;
         if frame.requires_response()
             && let Some(seq) = frame.command_sequence()
         {
             let ack = RcspFrame::ack_response(frame.opcode, seq);
-            let _ = self.link.write_with_timeout(
+            if let Err(err) = self.link.write_with_timeout(
                 &ack.encode(),
                 Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
-            );
+            ) {
+                tracing::debug!(%err, "failed to write unsolicited RCSP ACK");
+                if self.link.is_closed() || matches!(err, TransportError::Closed) {
+                    ack_err = Some(err);
+                }
+            }
         }
 
         match frame.opcode {
@@ -632,7 +666,7 @@ impl BudsSession {
                         self.verified_configs.insert(tlv.config_id);
                         if tlv.config_id == config_id::FIND_DEVICE && tlv.value.first() == Some(&0)
                         {
-                            self.active_find_target = None;
+                            self.active_find_mask = 0;
                         }
                         let _ = self.events_tx.send(SessionEvent::ConfigNotified {
                             config_id: tlv.config_id,
@@ -643,6 +677,10 @@ impl BudsSession {
             }
             _ => {}
         }
+        if let Some(err) = ack_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Waits for and processes the next unsolicited incoming chunk (`0x0E` battery/ANC or `0xF4`
@@ -651,7 +689,7 @@ impl BudsSession {
         let chunk = self.rx.recv().await.ok_or(TransportError::Closed)?;
         for incoming in self.decoder.push(&chunk)? {
             if incoming.is_command() {
-                self.handle_unsolicited(&incoming);
+                self.handle_unsolicited(&incoming)?;
             }
         }
         Ok(())
@@ -689,6 +727,23 @@ impl BudsSession {
         Ok(tlvs)
     }
 
+    /// Reads one or more config IDs (`0xF3`) once with an explicit bounded timeout.
+    pub async fn read_configs_with_timeout(
+        &mut self,
+        ids: &[u16],
+        timeout_ms: u64,
+    ) -> Result<Vec<DeviceConfigTlv>, TransportError> {
+        let seq = alloc_global_seq();
+        let resp = self
+            .exchange_once(build_get_configs(seq, ids), timeout_ms)
+            .await?;
+        let tlvs = DeviceConfigTlv::decode_all(resp.response_params())?;
+        for tlv in &tlvs {
+            self.verified_configs.insert(tlv.config_id);
+        }
+        Ok(tlvs)
+    }
+
     /// Guarded config write (`0xF2`): requires the config ID (or its canonical read ID, such as
     /// `0x001E` for `0x001D`) to be both in the protocol allowlist AND previously read on this device.
     pub async fn write_verified_config(
@@ -716,6 +771,21 @@ impl BudsSession {
         let seq = alloc_global_seq();
         let frame = build_set_config(seq, cfg_id, vec![u8::from(start)])?;
         let _ = self.exchange(frame).await?;
+        self.verified_configs.insert(cfg_id);
+        Ok(())
+    }
+
+    /// Starts or stops the fit test once with an explicit bounded timeout.
+    pub async fn set_ear_fit_test_with_timeout(
+        &mut self,
+        kind: FitTestKind,
+        start: bool,
+        timeout_ms: u64,
+    ) -> Result<(), TransportError> {
+        let cfg_id = kind.control_config_id();
+        let seq = alloc_global_seq();
+        let frame = build_set_config(seq, cfg_id, vec![u8::from(start)])?;
+        let _ = self.exchange_once(frame, timeout_ms).await?;
         self.verified_configs.insert(cfg_id);
         Ok(())
     }
@@ -772,23 +842,56 @@ impl BudsSession {
         Ok(())
     }
 
+    fn find_target_bits(target: FindTarget) -> u8 {
+        match target {
+            FindTarget::Left => 0b01,
+            FindTarget::Right => 0b10,
+            FindTarget::Both => 0b11,
+        }
+    }
+
     /// Starts or stops Find Device (`0x09`) and remembers active ring state for teardown stop.
     pub async fn set_find_device(
         &mut self,
         ringing: bool,
         target: FindTarget,
     ) -> Result<(), TransportError> {
+        let bits = Self::find_target_bits(target);
+        if ringing {
+            // Mark optimistically before transmit so a timeout after the buds already started
+            // ringing still sends a stop on teardown.
+            self.active_find_mask |= bits;
+        }
         let seq = alloc_global_seq();
-        let _ = self
+        let res = self
             .exchange(build_set_find_device(seq, ringing, target))
-            .await?;
-        self.active_find_target = ringing.then_some(target);
-        Ok(())
+            .await;
+        match res {
+            Ok(_) => {
+                if !ringing {
+                    self.active_find_mask &= !bits;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if ringing && !matches!(err, TransportError::Timeout(_)) {
+                    self.active_find_mask &= !bits;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Tears down the session cleanly, stopping any active Find ring before closing transport.
     pub async fn close_quiet(mut self) {
-        if let Some(target) = self.active_find_target.take() {
+        let mask = std::mem::take(&mut self.active_find_mask);
+        let stop_target = match mask {
+            0b01 => Some(FindTarget::Left),
+            0b10 => Some(FindTarget::Right),
+            0b11 => Some(FindTarget::Both),
+            _ => None,
+        };
+        if let Some(target) = stop_target {
             let seq = alloc_global_seq();
             let _ = self
                 .exchange_once(

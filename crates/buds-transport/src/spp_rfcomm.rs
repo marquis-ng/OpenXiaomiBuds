@@ -51,18 +51,18 @@ impl SppSessionLink {
     }
 
     #[cfg(not(windows))]
-    pub fn write(&self, _data: &[u8]) -> Result<(), TransportError> {
+    pub fn write(&mut self, _data: &[u8]) -> Result<(), TransportError> {
         Err(TransportError::UnsupportedPlatform)
     }
 
     #[cfg(windows)]
-    pub fn write(&self, data: &[u8]) -> Result<(), TransportError> {
+    pub fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         self.write_with_timeout(data, DEFAULT_WRITE_TIMEOUT)
     }
 
     #[cfg(not(windows))]
     pub fn write_with_timeout(
-        &self,
+        &mut self,
         _data: &[u8],
         _timeout: Duration,
     ) -> Result<(), TransportError> {
@@ -71,8 +71,22 @@ impl SppSessionLink {
     }
 
     #[cfg(windows)]
-    pub fn write_with_timeout(&self, data: &[u8], timeout: Duration) -> Result<(), TransportError> {
+    pub fn write_with_timeout(
+        &mut self,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
         self.inner.write_with_timeout(data, timeout)
+    }
+
+    #[cfg(not(windows))]
+    pub fn is_closed(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 
     #[cfg(not(windows))]
@@ -112,7 +126,7 @@ mod win_impl {
         stop: Arc<AtomicBool>,
         cancel_signal: Arc<(Mutex<bool>, Condvar)>,
         reader_thread: Option<JoinHandle<()>>,
-        poisoned: AtomicBool,
+        poisoned: Arc<AtomicBool>,
         closed: bool,
     }
 
@@ -307,8 +321,11 @@ mod win_impl {
 
             let stop = Arc::new(AtomicBool::new(false));
             let reader_stop = Arc::clone(&stop);
+            let poisoned = Arc::new(AtomicBool::new(false));
+            let reader_poisoned = Arc::clone(&poisoned);
             let cancel_signal = Arc::new((Mutex::new(false), Condvar::new()));
             let reader_signal = Arc::clone(&cancel_signal);
+            let reader_on_err = reader.clone();
             let reader_thread = std::thread::Builder::new()
                 .name("buds-winrt-spp-reader".into())
                 .spawn(move || {
@@ -364,9 +381,11 @@ mod win_impl {
                             Ok(_) | Err(_) => break,
                         }
                     }
+                    reader_poisoned.store(true, Ordering::SeqCst);
                     let _ = reader.Close();
                 })
                 .inspect_err(|_| {
+                    let _ = reader_on_err.Close();
                     let _ = writer.Close();
                     close_all();
                 })
@@ -381,15 +400,19 @@ mod win_impl {
                     stop,
                     cancel_signal,
                     reader_thread: Some(reader_thread),
-                    poisoned: AtomicBool::new(false),
+                    poisoned,
                     closed: false,
                 },
                 uuid_used,
             ))
         }
 
+        pub fn is_closed(&self) -> bool {
+            self.closed || self.poisoned.load(Ordering::SeqCst)
+        }
+
         pub fn write_with_timeout(
-            &self,
+            &mut self,
             data: &[u8],
             timeout: Duration,
         ) -> Result<(), TransportError> {

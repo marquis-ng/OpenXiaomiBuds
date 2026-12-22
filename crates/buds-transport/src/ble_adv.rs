@@ -63,18 +63,28 @@ impl PassiveAdvertWatcher {
         use windows_core::Ref;
 
         let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<AdvCtrl>();
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), TransportError>>(1);
         let stopped_tx = ctrl_tx.clone();
 
         let thread = std::thread::Builder::new()
             .name("buds-ble-adv-mta".into())
             .spawn(move || {
                 let _ = windows_core::init_mta();
-                let Ok(watcher) = BluetoothLEAdvertisementWatcher::new() else {
-                    tracing::warn!("failed to create BluetoothLEAdvertisementWatcher");
-                    return;
+                let watcher = match BluetoothLEAdvertisementWatcher::new() {
+                    Ok(w) => w,
+                    Err(err) => {
+                        tracing::warn!(?err, "failed to create BluetoothLEAdvertisementWatcher");
+                        let _ = init_tx.send(Err(TransportError::Platform(format!(
+                            "BluetoothLEAdvertisementWatcher::new failed: {err}"
+                        ))));
+                        return;
+                    }
                 };
                 if let Err(err) = watcher.SetScanningMode(BluetoothLEScanningMode::Passive) {
                     tracing::warn!(?err, "failed to set passive BLE scan mode");
+                    let _ = init_tx.send(Err(TransportError::Platform(format!(
+                        "SetScanningMode failed: {err}"
+                    ))));
                     return;
                 }
                 let _ = watcher.SetAllowExtendedAdvertisements(true);
@@ -96,7 +106,7 @@ impl PassiveAdvertWatcher {
                             let buffer = section.Data()?;
                             let reader = DataReader::FromBuffer(&buffer)?;
                             let len = reader.UnconsumedBufferLength()? as usize;
-                            if len < 22 {
+                            if len < 18 {
                                 continue;
                             }
                             let mut bytes = vec![0u8; len];
@@ -150,16 +160,33 @@ impl PassiveAdvertWatcher {
                     Ok(())
                 });
 
-                let Ok(rx_token) = watcher.Received(&handler) else {
-                    tracing::warn!("failed to subscribe to BLE advertisement events");
-                    return;
+                let rx_token = match watcher.Received(&handler) {
+                    Ok(tok) => tok,
+                    Err(err) => {
+                        tracing::warn!(?err, "failed to subscribe to BLE advertisement events");
+                        let _ = init_tx.send(Err(TransportError::Platform(format!(
+                            "watcher.Received failed: {err}"
+                        ))));
+                        return;
+                    }
                 };
                 let stopped_token = watcher.Stopped(&stopped_handler).ok();
+                let _ = init_tx.send(Ok(()));
 
                 let mut backoff = Duration::from_secs(2);
                 let max_backoff = Duration::from_secs(30);
 
-                loop {
+                'outer: loop {
+                    // Drain any stale WatcherStopped notifications queued before re-arming.
+                    loop {
+                        match ctrl_rx.try_recv() {
+                            Ok(AdvCtrl::WatcherStopped) => {}
+                            Ok(AdvCtrl::Stop)
+                            | Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'outer,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+
                     let started_at = Instant::now();
                     let mut healthy_run = false;
                     match watcher.Start() {
@@ -181,13 +208,25 @@ impl PassiveAdvertWatcher {
                     }
 
                     // Wait with capped exponential backoff before restarting, exiting immediately on Stop.
-                    match ctrl_rx.recv_timeout(backoff) {
-                        Ok(AdvCtrl::Stop)
-                        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let retry_at = Instant::now() + backoff;
+                    let mut should_exit = false;
+                    loop {
+                        let remaining = retry_at.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
                             break;
                         }
-                        Ok(AdvCtrl::WatcherStopped)
-                        | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        match ctrl_rx.recv_timeout(remaining) {
+                            Ok(AdvCtrl::Stop)
+                            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                should_exit = true;
+                                break;
+                            }
+                            Ok(AdvCtrl::WatcherStopped) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        }
+                    }
+                    if should_exit {
+                        break;
                     }
                     if !healthy_run {
                         backoff = (backoff * 2).min(max_backoff);
@@ -202,9 +241,28 @@ impl PassiveAdvertWatcher {
             })
             .map_err(|e| TransportError::Platform(e.to_string()))?;
 
-        Ok(Self {
-            ctrl_tx: Some(ctrl_tx),
-            thread: Some(thread),
-        })
+        match init_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                ctrl_tx: Some(ctrl_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = ctrl_tx.send(AdvCtrl::Stop);
+                tracing::warn!("BLE advert watcher timed out during startup; detaching thread");
+                Err(TransportError::Platform(
+                    "BLE advert watcher startup timed out".to_string(),
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                Err(TransportError::Platform(
+                    "BLE advert watcher thread exited before completing initialization".to_string(),
+                ))
+            }
+        }
     }
 }

@@ -23,13 +23,24 @@ pub(crate) fn await_action_with_timeout(
         let _ = tx.send(());
         Ok(())
     });
-    op.SetCompleted(&handler)
-        .map_err(|e| TransportError::Platform(e.to_string()))?;
-    if rx.recv_timeout(timeout).is_err() {
+    if let Err(e) = op.SetCompleted(&handler) {
         let _ = op.Cancel();
-        return Err(TransportError::Timeout(
-            u64::try_from(timeout.as_millis()).unwrap_or(8_000),
-        ));
+        return Err(TransportError::Platform(e.to_string()));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = op.Cancel();
+            return Err(TransportError::Timeout(
+                u64::try_from(timeout.as_millis()).unwrap_or(8_000),
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = op.Cancel();
+            return Err(TransportError::Platform(
+                "WinRT async completion handler dropped before firing".to_string(),
+            ));
+        }
     }
     op.GetResults()
         .map_err(|e| TransportError::Platform(e.to_string()))
@@ -49,13 +60,24 @@ pub(crate) fn await_op_with_timeout<T: RuntimeType>(
         let _ = tx.send(());
         Ok(())
     });
-    op.SetCompleted(&handler)
-        .map_err(|e| TransportError::Platform(e.to_string()))?;
-    if rx.recv_timeout(timeout).is_err() {
+    if let Err(e) = op.SetCompleted(&handler) {
         let _ = op.Cancel();
-        return Err(TransportError::Timeout(
-            u64::try_from(timeout.as_millis()).unwrap_or(8_000),
-        ));
+        return Err(TransportError::Platform(e.to_string()));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = op.Cancel();
+            return Err(TransportError::Timeout(
+                u64::try_from(timeout.as_millis()).unwrap_or(8_000),
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = op.Cancel();
+            return Err(TransportError::Platform(
+                "WinRT async completion handler dropped before firing".to_string(),
+            ));
+        }
     }
     op.GetResults()
         .map_err(|e| TransportError::Platform(e.to_string()))

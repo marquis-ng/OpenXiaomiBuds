@@ -77,7 +77,7 @@ mod win_impl {
     }
 
     enum CtrlMsg {
-        Stopped(WatcherSlot),
+        Stopped(WatcherSlot, u64),
         Shutdown,
     }
 
@@ -88,6 +88,7 @@ mod win_impl {
     }
 
     struct WatchedDevice {
+        id: u64,
         watcher: DeviceWatcher,
         added_token: Option<i64>,
         updated_token: Option<i64>,
@@ -139,8 +140,17 @@ mod win_impl {
                 .name("buds-conn-watch".into())
                 .spawn(move || {
                     let _ = windows_core::init_mta();
-                    let mut classic = start_slot(WatcherSlot::Classic, &tx, &ctrl_tx_thread).ok();
-                    let mut ble = start_slot(WatcherSlot::Ble, &tx, &ctrl_tx_thread).ok();
+                    let mut next_id: u64 = 1;
+                    let mut alloc_id = || {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
+                        id
+                    };
+                    let mut classic =
+                        start_slot(WatcherSlot::Classic, alloc_id(), &tx, &ctrl_tx_thread, false)
+                            .ok();
+                    let mut ble =
+                        start_slot(WatcherSlot::Ble, alloc_id(), &tx, &ctrl_tx_thread, false).ok();
 
                     if classic.is_none() && ble.is_none() {
                         let _ = init_tx.send(Err(TransportError::Platform(
@@ -152,29 +162,30 @@ mod win_impl {
 
                     let mut classic_backoff = INITIAL_RESTART_BACKOFF;
                     let mut ble_backoff = INITIAL_RESTART_BACKOFF;
-                    let mut pending_classic_restart = classic.is_none();
-                    let mut pending_ble_restart = ble.is_none();
+                    let mut classic_retry_at = classic
+                        .is_none()
+                        .then(|| std::time::Instant::now() + classic_backoff);
+                    let mut ble_retry_at = ble
+                        .is_none()
+                        .then(|| std::time::Instant::now() + ble_backoff);
 
                     loop {
-                        let wait = if pending_classic_restart || pending_ble_restart {
-                            let mut d = MAX_RESTART_BACKOFF;
-                            if pending_classic_restart {
-                                d = d.min(classic_backoff);
-                            }
-                            if pending_ble_restart {
-                                d = d.min(ble_backoff);
-                            }
-                            Some(d)
-                        } else {
-                            None
+                        let next_deadline = match (classic_retry_at, ble_retry_at) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
                         };
 
-                        let msg = match wait {
-                            Some(delay) => match ctrl_rx.recv_timeout(delay) {
-                                Ok(m) => Some(m),
-                                Err(std_mpsc::RecvTimeoutError::Timeout) => None,
-                                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
-                            },
+                        let msg = match next_deadline {
+                            Some(deadline) => {
+                                let delay = deadline.saturating_duration_since(std::time::Instant::now());
+                                match ctrl_rx.recv_timeout(delay) {
+                                    Ok(m) => Some(m),
+                                    Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+                                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
                             None => match ctrl_rx.recv() {
                                 Ok(m) => Some(m),
                                 Err(_) => break,
@@ -183,26 +194,39 @@ mod win_impl {
 
                         match msg {
                             Some(CtrlMsg::Shutdown) => break,
-                            Some(CtrlMsg::Stopped(WatcherSlot::Classic)) => {
+                            Some(CtrlMsg::Stopped(WatcherSlot::Classic, id)) => {
+                                if classic.as_ref().is_none_or(|w| w.id != id) {
+                                    continue;
+                                }
                                 tracing::info!(
                                     "Classic Bluetooth DeviceWatcher stopped; scheduling restart"
                                 );
                                 classic = None;
-                                pending_classic_restart = true;
+                                classic_retry_at = Some(std::time::Instant::now() + classic_backoff);
                             }
-                            Some(CtrlMsg::Stopped(WatcherSlot::Ble)) => {
+                            Some(CtrlMsg::Stopped(WatcherSlot::Ble, id)) => {
+                                if ble.as_ref().is_none_or(|w| w.id != id) {
+                                    continue;
+                                }
                                 tracing::info!(
                                     "BLE DeviceWatcher stopped; scheduling restart"
                                 );
                                 ble = None;
-                                pending_ble_restart = true;
+                                ble_retry_at = Some(std::time::Instant::now() + ble_backoff);
                             }
                             None => {
-                                if pending_classic_restart {
-                                    match start_slot(WatcherSlot::Classic, &tx, &ctrl_tx_thread) {
+                                let now = std::time::Instant::now();
+                                if classic_retry_at.is_some_and(|t| now >= t) {
+                                    match start_slot(
+                                        WatcherSlot::Classic,
+                                        alloc_id(),
+                                        &tx,
+                                        &ctrl_tx_thread,
+                                        true,
+                                    ) {
                                         Ok(w) => {
                                             classic = Some(w);
-                                            pending_classic_restart = false;
+                                            classic_retry_at = None;
                                             classic_backoff = INITIAL_RESTART_BACKOFF;
                                             tracing::info!(
                                                 "Classic Bluetooth DeviceWatcher restarted"
@@ -215,14 +239,22 @@ mod win_impl {
                                             );
                                             classic_backoff =
                                                 (classic_backoff * 2).min(MAX_RESTART_BACKOFF);
+                                            classic_retry_at =
+                                                Some(std::time::Instant::now() + classic_backoff);
                                         }
                                     }
                                 }
-                                if pending_ble_restart {
-                                    match start_slot(WatcherSlot::Ble, &tx, &ctrl_tx_thread) {
+                                if ble_retry_at.is_some_and(|t| now >= t) {
+                                    match start_slot(
+                                        WatcherSlot::Ble,
+                                        alloc_id(),
+                                        &tx,
+                                        &ctrl_tx_thread,
+                                        true,
+                                    ) {
                                         Ok(w) => {
                                             ble = Some(w);
-                                            pending_ble_restart = false;
+                                            ble_retry_at = None;
                                             ble_backoff = INITIAL_RESTART_BACKOFF;
                                             tracing::info!("BLE DeviceWatcher restarted");
                                         }
@@ -233,6 +265,8 @@ mod win_impl {
                                             );
                                             ble_backoff =
                                                 (ble_backoff * 2).min(MAX_RESTART_BACKOFF);
+                                            ble_retry_at =
+                                                Some(std::time::Instant::now() + ble_backoff);
                                         }
                                     }
                                 }
@@ -282,8 +316,10 @@ mod win_impl {
 
     fn start_slot(
         slot: WatcherSlot,
+        id: u64,
         tx: &mpsc::UnboundedSender<OsConnectionEvent>,
         ctrl_tx: &std_mpsc::Sender<CtrlMsg>,
+        emit_initial_connected: bool,
     ) -> Result<WatchedDevice, TransportError> {
         let selector = match slot {
             WatcherSlot::Classic => BluetoothDevice::GetDeviceSelectorFromPairingState(true)
@@ -291,15 +327,17 @@ mod win_impl {
             WatcherSlot::Ble => BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
                 .map_err(|e| TransportError::Platform(format!("BLE selector failed: {e}")))?,
         };
-        start_one_watcher(&selector, slot, tx, ctrl_tx)
+        start_one_watcher(&selector, slot, id, tx, ctrl_tx, emit_initial_connected)
     }
 
     #[allow(clippy::too_many_lines)]
     fn start_one_watcher(
         selector: &HSTRING,
         slot: WatcherSlot,
+        id: u64,
         tx: &mpsc::UnboundedSender<OsConnectionEvent>,
         ctrl_tx: &std_mpsc::Sender<CtrlMsg>,
+        emit_initial_connected: bool,
     ) -> Result<WatchedDevice, TransportError> {
         let props: IIterable<HSTRING> = vec![HSTRING::from(PROP_IS_CONNECTED)].into();
         let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
@@ -311,7 +349,8 @@ mod win_impl {
 
         let state = Arc::new(Mutex::new(WatchState::default()));
 
-        // Added: seed known state; if a device appears already connected after initial scan, notify.
+        // Added: seed known state; notify if connected after initial scan or on post-restart enumeration
+        // (e.g. after Sleep/Wake or Bluetooth radio toggle).
         let added_token = {
             let state = Arc::clone(&state);
             let tx = tx.clone();
@@ -330,7 +369,10 @@ mod win_impl {
                         .unwrap_or(false);
                     if let Ok(mut guard) = state.lock() {
                         let prev = guard.known_connected.insert(id.clone(), is_conn);
-                        if guard.initial_done && is_conn && prev != Some(true) {
+                        if (guard.initial_done || emit_initial_connected)
+                            && is_conn
+                            && prev != Some(true)
+                        {
                             let mac_address = parse_mac_from_device_id(&id);
                             let _ = tx.send(OsConnectionEvent {
                                 device_id: id,
@@ -431,7 +473,7 @@ mod win_impl {
             let ctrl_tx = ctrl_tx.clone();
             let handler = TypedEventHandler::new(
                 move |_w: Ref<'_, DeviceWatcher>, _args: Ref<'_, IInspectable>| {
-                    let _ = ctrl_tx.send(CtrlMsg::Stopped(slot));
+                    let _ = ctrl_tx.send(CtrlMsg::Stopped(slot, id));
                     Ok(())
                 },
             );
@@ -439,6 +481,7 @@ mod win_impl {
         };
 
         let entry = WatchedDevice {
+            id,
             watcher,
             added_token,
             updated_token,

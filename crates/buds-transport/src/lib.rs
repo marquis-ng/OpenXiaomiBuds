@@ -226,11 +226,18 @@ pub fn format_mac(addr: u64) -> String {
 /// Extracts the remote 48-bit Bluetooth MAC address from a Windows `DeviceInformation.Id`
 /// (e.g. `BluetoothLE#BluetoothLEaa:bb:cc:dd:ee:ff-11:22:33:44:55:66` or `Bluetooth#Bluetooth...-11:22:33:44:55:66`).
 pub fn parse_mac_from_device_id(device_id: &str) -> Option<u64> {
-    let tail = device_id.rsplit('-').next()?;
-    let hex: String = tail.chars().filter(char::is_ascii_hexdigit).collect();
-    if hex.len() != 12 {
+    let (_, tail) = device_id.rsplit_once('-')?;
+    let trimmed = tail.trim();
+    let is_valid_mac = (trimmed.len() == 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (trimmed.len() == 17
+            && trimmed.split(':').enumerate().all(|(i, part)| {
+                i < 6 && part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            && trimmed.split(':').count() == 6);
+    if !is_valid_mac {
         return None;
     }
+    let hex: String = trimmed.chars().filter(char::is_ascii_hexdigit).collect();
     u64::from_str_radix(&hex, 16).ok()
 }
 
@@ -246,6 +253,9 @@ mod tests {
 
         let classic = "Bluetooth#Bluetoothaa:bb:cc:dd:ee:ff-A0:B1:C2:D3:E4:F5";
         assert_eq!(parse_mac_from_device_id(classic), Some(0xA0B1_C2D3_E4F5));
+
+        let adapter_only = "BluetoothLE#BluetoothLEaa:bb:cc:dd:ee:ff";
+        assert_eq!(parse_mac_from_device_id(adapter_only), None);
     }
 
     #[test]

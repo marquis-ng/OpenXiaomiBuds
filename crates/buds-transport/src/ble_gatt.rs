@@ -132,113 +132,144 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
 
     let mut entries: Vec<(PairedDevice, Option<GUID>)> = Vec::new();
 
+    let mut ble_err: Option<TransportError> = None;
+    let mut classic_err: Option<TransportError> = None;
+
     // 1. Paired BLE devices (AssociationEndpoint with cached properties).
-    if let Ok(selector) = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
-        && let Ok(op) = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
-            &selector,
-            &additional_props,
-            DeviceInformationKind::AssociationEndpoint,
-        )
-        && let Ok(collection) = await_op_with_timeout(&op, Duration::from_secs(5))
-    {
-        for info in collection {
-            let Ok(id_h) = info.Id() else { continue };
-            let Ok(name_h) = info.Name() else { continue };
-            let id = String::from_utf16_lossy(&id_h);
-            let name = String::from_utf16_lossy(&name_h);
-            let (meta, container_id) = extract_meta(&name, &info);
-            let ble_address = parse_mac_from_device_id(&id);
-            let known_match = known_ids.iter().any(|kid| kid == &id)
-                || ble_address.is_some_and(|mac| {
-                    known_ids
-                        .iter()
-                        .any(|kid| parse_mac_from_device_id(kid) == Some(mac))
-                });
-            if !(is_xiaomi_earbud_candidate(&meta) || (known_match && passes_non_hid_filter(&meta)))
-            {
-                continue;
+    let ble_res = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
+        .map_err(|e| TransportError::Platform(e.to_string()))
+        .and_then(|selector| {
+            DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+                &selector,
+                &additional_props,
+                DeviceInformationKind::AssociationEndpoint,
+            )
+            .map_err(|e| TransportError::Platform(e.to_string()))
+        })
+        .and_then(|op| await_op_with_timeout(&op, Duration::from_secs(5)));
+    match ble_res {
+        Ok(collection) => {
+            for info in collection {
+                let Ok(id_h) = info.Id() else { continue };
+                let Ok(name_h) = info.Name() else { continue };
+                let id = String::from_utf16_lossy(&id_h);
+                let name = String::from_utf16_lossy(&name_h);
+                let (meta, container_id) = extract_meta(&name, &info);
+                let ble_address = parse_mac_from_device_id(&id);
+                let known_match = known_ids.iter().any(|kid| kid == &id)
+                    || ble_address.is_some_and(|mac| {
+                        known_ids
+                            .iter()
+                            .any(|kid| parse_mac_from_device_id(kid) == Some(mac))
+                    });
+                if !(is_xiaomi_earbud_candidate(&meta)
+                    || (known_match && passes_non_hid_filter(&meta)))
+                {
+                    continue;
+                }
+                let is_connected = info
+                    .Properties()
+                    .ok()
+                    .and_then(|props| lookup_bool(&props, h!("System.Devices.Aep.IsConnected")))
+                    .unwrap_or(false);
+                entries.push((
+                    PairedDevice {
+                        id: id.clone(),
+                        name,
+                        ble_id: Some(id),
+                        ble_address,
+                        edr_address: None,
+                        is_connected,
+                    },
+                    container_id.filter(|g| *g != GUID::zeroed()),
+                ));
             }
-            let is_connected = info
-                .Properties()
-                .ok()
-                .and_then(|props| lookup_bool(&props, h!("System.Devices.Aep.IsConnected")))
-                .unwrap_or(false);
-            entries.push((
-                PairedDevice {
-                    id: id.clone(),
-                    name,
-                    ble_id: Some(id),
-                    ble_address,
-                    edr_address: None,
-                    is_connected,
-                },
-                container_id.filter(|g| *g != GUID::zeroed()),
-            ));
+        }
+        Err(err) => {
+            tracing::warn!(%err, "WinRT paired BLE device enumeration failed");
+            ble_err = Some(err);
         }
     }
 
     // 2. Paired Classic BR/EDR devices (needed for RFCOMM/SPP fallback).
-    if let Ok(selector) = BluetoothDevice::GetDeviceSelectorFromPairingState(true)
-        && let Ok(op) = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
-            &selector,
-            &additional_props,
-            DeviceInformationKind::AssociationEndpoint,
-        )
-        && let Ok(collection) = await_op_with_timeout(&op, Duration::from_secs(5))
-    {
-        for info in collection {
-            let Ok(id_h) = info.Id() else { continue };
-            let Ok(name_h) = info.Name() else { continue };
-            let id = String::from_utf16_lossy(&id_h);
-            let name = String::from_utf16_lossy(&name_h);
-            let (meta, container_id) = extract_meta(&name, &info);
-            let edr_address = parse_mac_from_device_id(&id);
-            let known_match = known_ids.iter().any(|kid| kid == &id)
-                || edr_address.is_some_and(|mac| {
-                    known_ids
-                        .iter()
-                        .any(|kid| parse_mac_from_device_id(kid) == Some(mac))
-                });
-            if !(is_xiaomi_earbud_candidate(&meta) || (known_match && passes_non_hid_filter(&meta)))
-            {
-                continue;
-            }
-            let is_connected = info
-                .Properties()
-                .ok()
-                .and_then(|props| lookup_bool(&props, h!("System.Devices.Aep.IsConnected")))
-                .unwrap_or(false);
+    let classic_res = BluetoothDevice::GetDeviceSelectorFromPairingState(true)
+        .map_err(|e| TransportError::Platform(e.to_string()))
+        .and_then(|selector| {
+            DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+                &selector,
+                &additional_props,
+                DeviceInformationKind::AssociationEndpoint,
+            )
+            .map_err(|e| TransportError::Platform(e.to_string()))
+        })
+        .and_then(|op| await_op_with_timeout(&op, Duration::from_secs(5)));
+    match classic_res {
+        Ok(collection) => {
+            for info in collection {
+                let Ok(id_h) = info.Id() else { continue };
+                let Ok(name_h) = info.Name() else { continue };
+                let id = String::from_utf16_lossy(&id_h);
+                let name = String::from_utf16_lossy(&name_h);
+                let (meta, container_id) = extract_meta(&name, &info);
+                let edr_address = parse_mac_from_device_id(&id);
+                let known_match = known_ids.iter().any(|kid| kid == &id)
+                    || edr_address.is_some_and(|mac| {
+                        known_ids
+                            .iter()
+                            .any(|kid| parse_mac_from_device_id(kid) == Some(mac))
+                    });
+                if !(is_xiaomi_earbud_candidate(&meta)
+                    || (known_match && passes_non_hid_filter(&meta)))
+                {
+                    continue;
+                }
+                let is_connected = info
+                    .Properties()
+                    .ok()
+                    .and_then(|props| lookup_bool(&props, h!("System.Devices.Aep.IsConnected")))
+                    .unwrap_or(false);
 
-            // Merge with an existing BLE entry strictly by ContainerId or MAC address
-            // (never by name alone, so two pairs of the same model stay distinct).
-            let valid_container = container_id.filter(|g| *g != GUID::zeroed());
-            let matched = entries.iter_mut().find(|(d, cid)| {
-                (valid_container.is_some() && *cid == valid_container)
-                    || (edr_address.is_some() && d.ble_address == edr_address)
-            });
-            if let Some((existing, cid)) = matched {
-                existing.edr_address = edr_address.or(existing.edr_address);
-                existing.is_connected |= is_connected;
-                if existing.name.trim().is_empty() && !name.trim().is_empty() {
-                    existing.name = name;
+                // Merge with an existing BLE entry strictly by ContainerId or MAC address
+                // (never by name alone, so two pairs of the same model stay distinct).
+                let valid_container = container_id.filter(|g| *g != GUID::zeroed());
+                let matched = entries.iter_mut().find(|(d, cid)| {
+                    (valid_container.is_some() && *cid == valid_container)
+                        || (edr_address.is_some() && d.ble_address == edr_address)
+                });
+                if let Some((existing, cid)) = matched {
+                    existing.edr_address = edr_address.or(existing.edr_address);
+                    existing.is_connected |= is_connected;
+                    if existing.name.trim().is_empty() && !name.trim().is_empty() {
+                        existing.name = name;
+                    }
+                    if cid.is_none() {
+                        *cid = valid_container;
+                    }
+                } else {
+                    entries.push((
+                        PairedDevice {
+                            id,
+                            name,
+                            ble_id: None,
+                            ble_address: None,
+                            edr_address,
+                            is_connected,
+                        },
+                        None,
+                    ));
                 }
-                if cid.is_none() {
-                    *cid = valid_container;
-                }
-            } else {
-                entries.push((
-                    PairedDevice {
-                        id,
-                        name,
-                        ble_id: None,
-                        ble_address: None,
-                        edr_address,
-                        is_connected,
-                    },
-                    container_id,
-                ));
             }
         }
+        Err(err) => {
+            tracing::warn!(%err, "WinRT paired Classic device enumeration failed");
+            classic_err = Some(err);
+        }
+    }
+
+    if let (Some(b_err), Some(c_err)) = (ble_err, classic_err) {
+        return Err(TransportError::Platform(format!(
+            "Bluetooth device enumeration failed (BLE: {b_err}; Classic: {c_err})"
+        )));
     }
 
     let mut devices: Vec<PairedDevice> = entries.into_iter().map(|(d, _)| d).collect();
@@ -306,7 +337,7 @@ impl BleGattLink {
         Ok((Self { inner }, rx))
     }
 
-    /// Writes bytes to the control characteristic using write-with-response.
+    /// Writes bytes to the control characteristic using the negotiated GATT write option.
     #[cfg(not(windows))]
     pub fn write(&self, _data: &[u8]) -> Result<(), TransportError> {
         Err(TransportError::UnsupportedPlatform)
@@ -331,6 +362,17 @@ impl BleGattLink {
     #[cfg(windows)]
     pub fn write_with_timeout(&self, data: &[u8], timeout: Duration) -> Result<(), TransportError> {
         self.inner.write_with_timeout(data, timeout)
+    }
+
+    /// Returns `true` if the GATT link has been closed or disconnected.
+    #[cfg(not(windows))]
+    pub fn is_closed(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 
     /// Cleanly disables notifications and closes GATT handles without unpairing or touching A2DP/HFP.
@@ -697,6 +739,10 @@ mod win_impl {
             let _ = self.device.Close();
         }
 
+        pub fn is_closed(&self) -> bool {
+            self.closed || self.incoming_tx.lock().map_or(true, |g| g.is_none())
+        }
+
         pub fn close(mut self) {
             self.close_inner();
         }
@@ -727,10 +773,15 @@ mod win_impl {
         let services = svc_res
             .Services()
             .map_err(|e| TransportError::Platform(e.to_string()))?;
-        if services.Size().unwrap_or(0) > 0 {
-            return services
-                .GetAt(0)
-                .map_err(|e| TransportError::Platform(e.to_string()));
+        let size = services.Size().unwrap_or(0);
+        if size > 0 {
+            let selected = services.GetAt(0);
+            for idx in 1..size {
+                if let Ok(extra) = services.GetAt(idx) {
+                    let _ = extra.Close();
+                }
+            }
+            return selected.map_err(|e| TransportError::Platform(e.to_string()));
         }
 
         let all_op = device
