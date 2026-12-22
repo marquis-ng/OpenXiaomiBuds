@@ -38,7 +38,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.supports_wear_detection() {
         rows.push(keyed(
-            "settings-wear",
+            format!("settings-wear-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::IN_EAR,
                 "In-ear detection",
@@ -52,7 +52,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::AUTO_ANSWER_PHONE) {
         rows.push(keyed(
-            "settings-auto-answer",
+            format!("settings-auto-answer-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::AUTO_ANSWER,
                 "Take calls automatically",
@@ -95,7 +95,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::DUAL_CONNECTION) {
         rows.push(keyed(
-            "settings-dual",
+            format!("settings-dual-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::DUAL_CONNECTION,
                 "Dual connection",
@@ -109,7 +109,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::LOW_LATENCY) {
         rows.push(keyed(
-            "settings-low-latency",
+            format!("settings-low-latency-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::LOW_LATENCY,
                 "Low latency",

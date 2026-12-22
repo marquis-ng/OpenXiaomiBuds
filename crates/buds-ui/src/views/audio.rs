@@ -112,7 +112,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::VIRTUAL_SURROUND) {
         rows.push(keyed(
-            "audio-virtual-surround",
+            format!("audio-virtual-surround-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::SURROUND,
                 "Immersive sound",
@@ -171,13 +171,13 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if spatial_on && is_xiaomi_mode && state.supports_head_tracking() {
         rows.push(keyed(
-            "audio-head-tracking",
+            format!("audio-head-tracking-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::HEAD_TRACKING,
                 "Track head movement",
                 "Experience enhanced sense of space and direction for supported audio and video",
                 state.spatial.head_tracking_enabled(),
-                true,
+                !state.bluetooth_96k_blocked,
                 ctx.callback(AppMessage::SetHeadTracking),
             ),
         ));
@@ -194,7 +194,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                         &format!("scene-{}", scene as u8),
                         label,
                         state.scene == Some(scene),
-                        true,
+                        !state.bluetooth_96k_blocked,
                         i32::try_from(idx).unwrap_or(0),
                         ctx.message(AppMessage::SetScene(Some(scene))),
                     )
@@ -238,7 +238,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             settings_option_card(
                 "Scene rendering",
                 "Adjust the equalizer independently depending on the situation",
-                true,
+                !state.bluetooth_96k_blocked,
                 scene_content,
             ),
         ));
@@ -246,7 +246,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::NOTIFICATION_SOUND) {
         rows.push(keyed(
-            "audio-notif-sound",
+            format!("audio-notif-sound-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::PROMPTS,
                 "Immersive sound prompts",
@@ -278,7 +278,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::ADAPTIVE_SENSE) {
         rows.push(keyed(
-            "audio-adaptive-sense",
+            format!("audio-adaptive-sense-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::ADAPTIVE_SOUND,
                 "Adaptive sound",
@@ -292,7 +292,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::ADAPTIVE_VOLUME) {
         rows.push(keyed(
-            "audio-adaptive-volume",
+            format!("audio-adaptive-volume-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::ADAPTIVE_VOLUME,
                 "Adaptive volume",
@@ -306,7 +306,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     if state.can_write_config(config_id::ENHANCED_SOUND) {
         rows.push(keyed(
-            "audio-enhanced-sound",
+            format!("audio-enhanced-sound-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::ENHANCED_SOUND,
                 "Enhanced sound",

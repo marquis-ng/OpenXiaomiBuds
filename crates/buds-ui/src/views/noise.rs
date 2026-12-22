@@ -75,7 +75,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         // manual depth whenever either auto-ANC mode is active.
         if state.can_write_config(config_id::SMART_DENOISE) {
             rows.push(keyed(
-                "anc-smart",
+                format!("anc-smart-{}", state.toggle_revert_gen),
                 settings_toggle_row(
                     glyphs::SMART_ANC,
                     "Smart noise cancellation",
@@ -89,7 +89,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
         if state.can_write_config(config_id::AUTO_NOISE) {
             rows.push(keyed(
-                "anc-adaptive",
+                format!("anc-adaptive-{}", state.toggle_revert_gen),
                 settings_toggle_row(
                     glyphs::ADAPTIVE_ANC,
                     "Adaptive noise cancellation",
@@ -106,8 +106,10 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         {
             let manual_enabled = !state.smart_denoise && !state.auto_noise;
             let depth_key = match &anc_depth {
-                AncDepthControl::Slider(_) => "anc-depth-slider",
-                AncDepthControl::Discrete(_) => "anc-depth-discrete",
+                AncDepthControl::Slider(_) => {
+                    format!("anc-depth-slider-{}", state.toggle_revert_gen)
+                }
+                AncDepthControl::Discrete(_) => "anc-depth-discrete".to_string(),
             };
             rows.push(keyed(
                 depth_key,

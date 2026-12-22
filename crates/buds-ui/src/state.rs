@@ -390,7 +390,9 @@ impl AppState {
         self.fit_result = None;
         self.rename_in_flight = false;
         self.rename_draft.clear();
-        self.pending_dialog = None;
+        if !matches!(self.pending_dialog, Some(ConfirmDialog::EditShortcut)) {
+            self.pending_dialog = None;
+        }
     }
 
     /// Restores cached `(vid, pid)`, `color_type`, and artwork URL for `selected_device_id`
@@ -525,9 +527,10 @@ impl AppState {
         {
             return false;
         }
+        let fw = self.firmware_left.or(self.firmware_right);
         self.cloud_device
             .as_ref()
-            .and_then(|d| d.allows_config(config_id))
+            .and_then(|d| d.allows_config_for_fw(config_id, fw))
             .unwrap_or(true)
     }
 
@@ -755,6 +758,7 @@ pub enum AppMessage {
     HotkeyCycleNoise,
     HotkeyRegistrationFailed,
     BackgroundIdleDisconnect(u64),
+    RetryAutoConnect(u64),
 
     // User controls
     SetNoiseMode(NoiseMode),
