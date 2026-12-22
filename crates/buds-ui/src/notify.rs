@@ -5,7 +5,7 @@
 //! via per-device toast `Tag`) while holding zero persistent `MiWear` sessions in the background.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use buds_protocol::models::{BatteryCell, BatterySnapshot};
@@ -102,33 +102,43 @@ impl LowBatteryTracker {
         device_image_path: Option<&str>,
     ) {
         let entry = self.devices.entry(device_key.to_string()).or_default();
+        let mut next = *entry;
         let mut newly_low: Vec<(&'static str, &'static str, u8)> = Vec::new();
 
-        if let Some(pct) = check_slot(battery.left, &mut entry.left_tier) {
+        if let Some(pct) = check_slot(battery.left, &mut next.left_tier) {
             newly_low.push(("Left earbud", "Left", pct));
         }
-        if let Some(pct) = check_slot(battery.right, &mut entry.right_tier) {
+        if let Some(pct) = check_slot(battery.right, &mut next.right_tier) {
             newly_low.push(("Right earbud", "Right", pct));
         }
-        if let Some(pct) = check_slot(battery.case, &mut entry.case_tier) {
+        if let Some(pct) = check_slot(battery.case, &mut next.case_tier) {
             newly_low.push(("Charging case", "Case", pct));
         }
 
         if newly_low.is_empty() {
+            // Still commit tier resets (e.g., charging or recharged above reset threshold).
+            entry.left_tier = next.left_tier;
+            entry.right_tier = next.right_tier;
+            entry.case_tier = next.case_tier;
             return;
         }
 
-        entry.last_notified_at = Some(Instant::now());
         let body = format_low_battery_body(&newly_low);
         let tag = device_toast_tag(device_key);
-        if let Err(err) = show_toast(
+        match show_toast(
             device_name,
             &body,
             icon_path,
             device_image_path,
             Some((LOW_BATTERY_TOAST_GROUP, &tag)),
         ) {
-            tracing::debug!(%err, "low-battery toast notification failed");
+            Ok(()) => {
+                next.last_notified_at = Some(Instant::now());
+                *entry = next;
+            }
+            Err(err) => {
+                tracing::debug!(%err, "low-battery toast notification failed");
+            }
         }
     }
 
@@ -192,6 +202,7 @@ fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if matches!(c as u32, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F) => {}
             other => out.push(other),
         }
     }
@@ -199,70 +210,97 @@ fn escape_xml(input: &str) -> String {
 }
 
 fn file_uri_from_path(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    if normalized.starts_with("file:///") {
-        normalized
-    } else if normalized.starts_with('/') {
-        format!("file://{normalized}")
-    } else {
-        format!("file:///{normalized}")
+    if path.starts_with("file:///") || path.starts_with("file://") {
+        return path.to_string();
     }
+    let (prefix, raw_rest) = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        ("file://", unc)
+    } else if let Some(ext) = path.strip_prefix(r"\\?\") {
+        ("file:///", ext)
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        ("file://", unc)
+    } else {
+        ("file:///", path.strip_prefix('/').unwrap_or(path))
+    };
+    let normalized = raw_rest.replace('\\', "/");
+    let mut encoded = String::with_capacity(prefix.len() + normalized.len());
+    encoded.push_str(prefix);
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            ' ' => encoded.push_str("%20"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
 }
 
-/// Self-registers `HKCU\Software\Classes\AppUserModelId\OpenXiaomiBuds.App` once per process
+/// Self-registers `HKCU\Software\Classes\AppUserModelId\OpenXiaomiBuds.App`
 /// so unpackaged / portable / `cargo run` builds can deliver Windows Toast notifications without
 /// requiring an installed Start Menu shortcut.
 fn ensure_aumid_registered(icon_path: Option<&str>) {
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
-        use windows::Win32::Foundation::ERROR_SUCCESS;
-        use windows::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-            RegCreateKeyExW, RegSetValueExW,
-        };
-        use windows_core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows_core::w;
 
-        let mut key = HKEY::default();
-        // SAFETY: Constant NUL-terminated subkey and valid output HKEY pointer.
-        let err = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                w!(r"Software\Classes\AppUserModelId\OpenXiaomiBuds.App"),
-                Some(0),
-                None,
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                None,
-                &raw mut key,
-                None,
-            )
-        };
-        if err != ERROR_SUCCESS {
-            return;
-        }
+    // Tracks `(display_name_written, icon_uri_written)` so transient registry failures can retry
+    // and `IconUri` can be populated later if the first call passed `None`.
+    static REGISTERED: Mutex<(bool, bool)> = Mutex::new((false, false));
 
-        let write_reg_sz = |name: windows_core::PCWSTR, value: &str| {
-            let utf16: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-            let byte_len = utf16.len() * std::mem::size_of::<u16>();
-            // SAFETY: `utf16` is NUL-terminated and outlives `RegSetValueExW`.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), byte_len) };
-            // SAFETY: `key` is open with `KEY_SET_VALUE`.
-            unsafe {
-                let _ = RegSetValueExW(key, name, Some(0), REG_SZ, Some(bytes));
-            }
-        };
+    let Ok(mut state) = REGISTERED.lock() else {
+        return;
+    };
+    if state.0 && (icon_path.is_none() || state.1) {
+        return;
+    }
 
-        write_reg_sz(w!("DisplayName"), "OpenXiaomiBuds");
-        if let Some(icon) = icon_path {
-            write_reg_sz(w!("IconUri"), icon);
-        }
+    let mut key = HKEY::default();
+    // SAFETY: Constant NUL-terminated subkey and valid output HKEY pointer.
+    let err = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Classes\AppUserModelId\OpenXiaomiBuds.App"),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &raw mut key,
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return;
+    }
 
-        // SAFETY: `key` was opened by `RegCreateKeyExW` and is closed once here.
-        unsafe {
-            let _ = RegCloseKey(key);
-        }
-    });
+    let write_reg_sz = |name: windows_core::PCWSTR, value: &str| -> bool {
+        let utf16: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = utf16.len() * std::mem::size_of::<u16>();
+        // SAFETY: `utf16` is NUL-terminated and outlives `RegSetValueExW`.
+        let bytes = unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), byte_len) };
+        // SAFETY: `key` is open with `KEY_SET_VALUE`.
+        unsafe { RegSetValueExW(key, name, Some(0), REG_SZ, Some(bytes)) == ERROR_SUCCESS }
+    };
+
+    if !state.0 && write_reg_sz(w!("DisplayName"), "OpenXiaomiBuds") {
+        state.0 = true;
+    }
+    if !state.1
+        && let Some(icon) = icon_path
+        && write_reg_sz(w!("IconUri"), icon)
+    {
+        state.1 = true;
+    }
+
+    // SAFETY: `key` was opened by `RegCreateKeyExW` and is closed once here.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
 }
 
 fn show_toast(

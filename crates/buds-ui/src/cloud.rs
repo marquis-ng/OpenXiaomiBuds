@@ -68,10 +68,12 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
     let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() {
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        tracing::warn!(%err, path = %path.display(), "atomic_write failed to write temp file");
         let _ = std::fs::remove_file(&tmp);
         return;
     }
+    let mut last_err = None;
     for attempt in 0..4u32 {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return,
@@ -80,12 +82,19 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) {
                     && (err.kind() == std::io::ErrorKind::PermissionDenied
                         || err.raw_os_error() == Some(32)) =>
             {
+                last_err = Some(err);
                 std::thread::sleep(std::time::Duration::from_millis(
                     15 * u64::from(attempt + 1),
                 ));
             }
-            Err(_) => break,
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
         }
+    }
+    if let Some(err) = last_err {
+        tracing::warn!(%err, path = %path.display(), "atomic_write failed to rename temp file");
     }
     let _ = std::fs::remove_file(&tmp);
 }
