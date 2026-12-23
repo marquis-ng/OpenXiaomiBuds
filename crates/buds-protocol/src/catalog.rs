@@ -290,10 +290,11 @@ impl CloudDeviceInfo {
         for f in &self.func_list {
             if matches!(f.func_id, 1002 | 1003 | 1006 | 1007)
                 && let Some(raw) = f.extra_data.as_deref()
+                && !raw.trim().is_empty()
             {
+                saw_extra = true;
                 let repaired = raw.replace('\u{FF0C}', ",");
                 if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired) {
-                    saw_extra = true;
                     let auto_truthy = parsed.auto.as_ref().is_some_and(|v| match v {
                         serde_json::Value::Bool(b) => *b,
                         serde_json::Value::Number(n) => n.as_u64() == Some(1),
@@ -379,13 +380,23 @@ impl CloudDeviceInfo {
 
     /// Resolves EQ presets declared in `func_id` `2016`/`2006` `extra_data`, applying any
     /// qualifying `ota_sound_effect` override for `fw_version`.
-    fn base_sound_effect_presets(parsed: &SoundEffectExtra) -> Option<Vec<EqPreset>> {
+    fn base_sound_effect_presets(
+        parsed: &SoundEffectExtra,
+        fw_version: Option<FirmwareVersion>,
+    ) -> Option<Vec<EqPreset>> {
         let val = parsed.sound_effect.as_ref()?;
         let ids: Vec<u8> = if let Some(arr) = val.as_array() {
             arr.iter()
                 .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
                 .collect()
         } else if let Ok(entry) = serde_json::from_value::<SoundEffectEntry>(val.clone()) {
+            if let Some(fw) = fw_version
+                && !entry.fw_version.trim().is_empty()
+                && let Some(req) = FirmwareVersion::parse_dotted(&entry.fw_version)
+                && fw < req
+            {
+                return None;
+            }
             entry.effects
         } else {
             Vec::new()
@@ -435,7 +446,7 @@ impl CloudDeviceInfo {
                 }
 
                 if selected_presets.is_none() {
-                    selected_presets = Self::base_sound_effect_presets(&parsed);
+                    selected_presets = Self::base_sound_effect_presets(&parsed, fw_version);
                 }
 
                 if let Some(presets) = selected_presets {
@@ -524,7 +535,7 @@ impl CloudDeviceInfo {
                 } else {
                     // When firmware is unknown yet, allow Custom EQ if either the base presets
                     // or any valid OTA override enables `Personalized` (so initial probing doesn't
-                    // skip `0x0013` before `FIRMWARE_VERSIONS` is read).
+                    // skip `0x0037` before `FIRMWARE_VERSIONS` is read).
                     self.eq_presets(None)
                         .is_none_or(|p| p.contains(&EqPreset::Personalized))
                         || self.ota_enables_personalized_eq()
@@ -581,7 +592,7 @@ impl CloudDeviceInfo {
                 }
                 // Match `eq_presets()` precedence: once a usable 2016/2006 entry is found,
                 // do not fall through to a lower-precedence 2006 entry.
-                if has_any_valid_ota || Self::base_sound_effect_presets(&parsed).is_some() {
+                if has_any_valid_ota || Self::base_sound_effect_presets(&parsed, None).is_some() {
                     return false;
                 }
             }
@@ -592,10 +603,10 @@ impl CloudDeviceInfo {
     /// Returns the cloud-declared `click_action` codes for `gesture` if present in `func_list`.
     pub fn gesture_allowed_actions(&self, gesture: GestureType) -> Option<Vec<u8>> {
         let func_ids: &[u32] = match gesture {
-            GestureType::SingleTap => &[4006],
-            GestureType::DoubleTap => &[4001, 4004],
-            GestureType::TripleTap => &[4002, 4005],
-            GestureType::LongPress => &[4003],
+            GestureType::SingleTap => &[4006, 4012],
+            GestureType::DoubleTap => &[4001, 4004, 4013],
+            GestureType::TripleTap => &[4002, 4005, 4018],
+            GestureType::LongPress => &[4003, 4014],
             GestureType::Swipe => &[4011],
         };
         for &fid in func_ids {
@@ -930,7 +941,8 @@ mod tests {
         }"#;
         let info: CloudDeviceInfo = serde_json::from_str(json).unwrap();
         let presets = info.eq_presets(None).unwrap();
-        assert_eq!(presets.len(), 2);
+        assert_eq!(presets.len(), 3);
+        assert!(presets.contains(&EqPreset::Rock));
         assert!(!presets.contains(&EqPreset::Personalized));
         assert_eq!(
             info.allows_config_for_fw(config_id::CUSTOM_EQ, None),

@@ -176,8 +176,12 @@ pub fn build_get_run_info(seq: u8) -> RcspFrame {
     )
 }
 
+/// Maximum number of 2-byte config IDs that fit in a single `GET_DEVICE_CONFIG` frame.
+const MAX_GET_CONFIG_IDS: usize = (crate::frame::MAX_PAYLOAD_LEN - 1) / 2;
+
 /// `GET_DEVICE_CONFIG` (`0xF3`) for one or more 2-byte big-endian config IDs.
 pub fn build_get_configs(seq: u8, ids: &[u16]) -> RcspFrame {
+    let ids = &ids[..ids.len().min(MAX_GET_CONFIG_IDS)];
     let mut params = Vec::with_capacity(ids.len() * 2);
     for id in ids {
         params.extend_from_slice(&id.to_be_bytes());
@@ -247,8 +251,10 @@ pub fn build_set_wear_detection(seq: u8, enabled: bool) -> RcspFrame {
     build_allowed_short_vendor(seq, vendor_type::WEAR_DETECTION, &[u8::from(!enabled)])
 }
 
+const MAX_CUSTOM_EQ_BANDS: usize = 32;
+
 fn encode_custom_eq_payload(prefix: &[u8], bands: &[EqBand]) -> Result<Vec<u8>, ProtocolError> {
-    if bands.is_empty() || bands.len() > 32 {
+    if bands.is_empty() || bands.len() > MAX_CUSTOM_EQ_BANDS {
         return Err(ProtocolError::InvalidValue {
             field: "custom_eq.bands",
             detail: "band count must be between 1 and 32",
@@ -282,8 +288,8 @@ pub fn encode_preview_custom_eq_value(bands: &[EqBand]) -> Result<Vec<u8>, Proto
     encode_custom_eq_payload(&[0x05, 0x01, 0x01], bands)
 }
 
-/// Raw `0x37` payload for resetting Custom EQ (`[04][06][06][06]`).
-pub const RESET_CUSTOM_EQ_VALUE: [u8; 4] = [0x04, 0x06, 0x06, 0x06];
+/// Raw `0x37` payload for resetting Custom EQ (`[04][01][01][01]`).
+pub const RESET_CUSTOM_EQ_VALUE: [u8; 4] = [0x04, 0x01, 0x01, 0x01];
 
 /// Custom EQ save (`0xF2` config `0x37`: `[01][0A][01][01][01][00][count][bars...]`).
 pub fn build_set_custom_eq(seq: u8, bands: &[EqBand]) -> Result<RcspFrame, ProtocolError> {
@@ -508,15 +514,10 @@ pub fn parse_status_report(params: &[u8]) -> Result<DeviceStatusReport, Protocol
             status_tag::BATTERY => {
                 report.battery = Some(BatterySnapshot::from_rcsp_array(&tlv.value));
             }
-            status_tag::NOISE_MODE if tlv.value.len() == 1 => {
-                report.noise_mode = NoiseMode::from_u8(tlv.value[0]);
-            }
-            status_tag::NOISE_MODE
-                if tlv.value.len() == 3
-                    && report.battery.is_none()
-                    && tlv.value.iter().all(|&b| b == 0xFF || (b & 0x7F) <= 100) =>
-            {
-                report.battery = Some(BatterySnapshot::from_rcsp_array(&tlv.value));
+            status_tag::NOISE_MODE => {
+                if let Some(&mode_byte) = tlv.value.first() {
+                    report.noise_mode = NoiseMode::from_u8(mode_byte);
+                }
             }
             _ => {}
         }
@@ -650,7 +651,7 @@ pub fn parse_custom_eq(val: &[u8]) -> Option<CustomEqState> {
     let name = String::from_utf8_lossy(&val[6..bar_count_idx]).into_owned();
     let bar_count = usize::from(val[bar_count_idx]);
     let bars_start = bar_count_idx + 1;
-    if bar_count == 0 || bars_start + bar_count * 3 > val.len() {
+    if bar_count == 0 || bar_count > MAX_CUSTOM_EQ_BANDS || bars_start + bar_count * 3 > val.len() {
         return None;
     }
     let mut bands = Vec::with_capacity(bar_count);
@@ -670,10 +671,13 @@ pub fn parse_custom_eq(val: &[u8]) -> Option<CustomEqState> {
     })
 }
 
-/// Parses config `0x0B` (`[mode][level?]`) into `(NoiseMode, Option<u8>)`.
+/// Parses config `0x0B` (`[mode][level]`, requires at least 2 bytes) into `(NoiseMode, Option<u8>)`.
 pub fn parse_noise_level(val: &[u8]) -> Option<(NoiseMode, Option<u8>)> {
-    let mode = NoiseMode::from_u8(*val.first()?)?;
-    Some((mode, val.get(1).copied()))
+    if val.len() < 2 {
+        return None;
+    }
+    let mode = NoiseMode::from_u8(val[0])?;
+    Some((mode, Some(val[1])))
 }
 
 /// Decodes `0x000C` (`WEAR_STATUS`) payload byte 0.
@@ -725,8 +729,11 @@ pub fn parse_notification_volume(
 
 /// Decodes `0x000D` (`VOICE_DETECTION` / `CallListenerConfig`): 2 bytes `[is_open, resume_seconds]`.
 pub fn parse_voice_detection(value: &[u8]) -> Option<VoiceDetectionMode> {
-    let is_open = *value.first()? != 0;
-    let seconds = value.get(1).copied().unwrap_or(0);
+    if value.len() < 2 {
+        return None;
+    }
+    let is_open = value[0] == 1;
+    let seconds = value[1];
     VoiceDetectionMode::from_wire(is_open, seconds)
 }
 
@@ -1079,17 +1086,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_status_report_handles_three_byte_battery_on_tag_0x04() {
+    fn parse_status_report_treats_tag_0x04_strictly_as_anc_status() {
         let r1 = parse_status_report(&[0x02, 0x04, 0x01]).unwrap();
         assert_eq!(r1.noise_mode, Some(NoiseMode::Anc));
         assert_eq!(r1.battery, None);
 
-        let r2 = parse_status_report(&[0x04, 0x04, 80, 90, 50]).unwrap();
-        assert_eq!(r2.noise_mode, None);
-        let bat = r2.battery.expect("battery on tag 0x04");
-        assert_eq!(bat.left.percent, Some(80));
-        assert_eq!(bat.right.percent, Some(90));
-        assert_eq!(bat.case.percent, Some(50));
+        let r2 = parse_status_report(&[0x04, 0x04, 0x02, 90, 50]).unwrap();
+        assert_eq!(r2.noise_mode, Some(NoiseMode::Transparency));
+        assert_eq!(r2.battery, None);
+    }
+
+    #[test]
+    fn custom_eq_reset_payload_and_noise_level_length() {
+        assert_eq!(RESET_CUSTOM_EQ_VALUE, [0x04, 0x01, 0x01, 0x01]);
+        assert_eq!(parse_noise_level(&[0x01]), None);
+        assert_eq!(
+            parse_noise_level(&[0x01, 0x02]),
+            Some((NoiseMode::Anc, Some(2)))
+        );
     }
 
     #[test]

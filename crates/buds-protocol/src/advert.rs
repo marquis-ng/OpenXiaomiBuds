@@ -1,6 +1,6 @@
 //! Passive BLE Xiaomi Fast Connect advertisement parsers:
 //! - AD type `0x16` Service Data (`0xFD2D`, `[0x2D, 0xFD]` prefix).
-//! - AD type `0xFF` Manufacturer Specific Data (`[0xFF, 0xFF, 0x16, 0x01]` prefix,
+//! - AD type `0xFF` Manufacturer Specific Data (`[0xFF, 0xFF, 0x16|0x17, 0x01]` prefix,
 //!   continuously broadcast by P76 and newer `MiWear` earbuds while out of the case).
 
 use crate::ProtocolError;
@@ -67,17 +67,17 @@ impl FastConnectAdvert {
     }
 
     /// Parses raw AD type `0xFF` Manufacturer Specific Data bytes beginning with
-    /// `[0xFF, 0xFF, 0x16, 0x01]` (26-byte payload emitted by `miwear_ble_update_ble_adv_data`).
+    /// `[0xFF, 0xFF, 0x16|0x17, 0x01]` (26-byte payload emitted by `miwear_ble_update_ble_adv_data`).
     ///
     /// Layout (after the AD length and `0xFF` type header):
     /// - `[0..2]`: `0xFF, 0xFF` (company ID)
-    /// - `[2..4]`: `0x16, 0x01` (`MiWear` Fast Connect marker + record type)
-    /// - `[5]`: status flags (`0x51` / `0xA0` / `0x41` / `0x80`)
-    /// - `[6]`: secondary flags
+    /// - `[2..4]`: `0x16` or `0x17` (`MiWear` Fast Connect V3 marker) + `0x01` (record type)
+    /// - `[5]`: `minorId` bits `1..=3` and EDR MAC slot selector bit `0` (`0` = `[13..19]`, `1` = `[20..26]`)
+    /// - `[6]`: primary TWS/case/EDR status flags (`0x80` master2slave, `0x04` edrConnected, `0x02` boxStatus)
     /// - `[7]`: Right earbud battery (bit 7 = charging, bits 0..=6 = percent, `0xFF` = unknown)
     /// - `[8]`: Left earbud battery (bit 7 = charging, bits 0..=6 = percent, `0xFF` = unknown)
     /// - `[9]`: Charging case battery (bit 7 = charging, bits 0..=6 = percent, `0xFF` = unknown)
-    /// - `[13..19]`: Embedded Classic EDR MAC in `MiWear` wire order `[M1, M0, M2, M5, M4, M3]`
+    /// - `[13..19]` / `[20..26]`: Embedded Classic EDR MAC in `MiWear` wire order `[M1, M0, M2, M5, M4, M3]`
     /// - `[19]`: rolling sequence byte
     pub fn parse_manufacturer_data(section: &[u8]) -> Result<Self, ProtocolError> {
         if section.len() < 26 {
@@ -86,7 +86,11 @@ impl FastConnectAdvert {
                 actual: section.len(),
             });
         }
-        if section[0] != 0xFF || section[1] != 0xFF || section[2] != 0x16 || section[3] != 0x01 {
+        if section[0] != 0xFF
+            || section[1] != 0xFF
+            || !matches!(section[2], 0x16 | 0x17)
+            || section[3] != 0x01
+        {
             return Err(ProtocolError::InvalidAdvertisement);
         }
 
@@ -97,23 +101,38 @@ impl FastConnectAdvert {
         };
 
         // Reconstruct canonical big-endian 48-bit EDR MAC from BES wire order [M1, M0, M2, M5, M4, M3].
-        let mac_bytes = [
-            0,
-            0,
-            section[14],
-            section[13],
-            section[15],
-            section[18],
-            section[17],
-            section[16],
-        ];
+        // Per APK ParseScanData.parseBleScanMsg: (section[5] & 0x01) == 0 selects [13..19], else [20..26].
+        let mac_bytes = if (section[5] & 0x01) == 0 {
+            [
+                0,
+                0,
+                section[14],
+                section[13],
+                section[15],
+                section[18],
+                section[17],
+                section[16],
+            ]
+        } else {
+            [
+                0,
+                0,
+                section[21],
+                section[20],
+                section[22],
+                section[25],
+                section[24],
+                section[23],
+            ]
+        };
         let mac = u64::from_be_bytes(mac_bytes);
         let edr_address = (mac != 0 && mac != 0x0000_FFFF_FFFF_FFFF).then_some(mac);
 
         Ok(Self {
             record_type: section[3],
             flags: section[6],
-            paired: section[5] != 0,
+            // Paired status lives in the optional trailing scan-response record, not section[5].
+            paired: false,
             tx_power: 0,
             battery,
             sequence: section[19],
@@ -161,26 +180,34 @@ mod tests {
 
     #[test]
     fn parses_manufacturer_data_advert_with_battery_and_edr_mac() {
-        // Canonical EDR MAC: AA:BB:CC:DD:EE:FF -> wire order [BB, AA, CC, FF, EE, DD]
-        let raw: [u8; 26] = [
+        // Slot 0 (bit 0 == 0): 11:22:33:44:55:66 -> wire order [22, 11, 33, 66, 55, 44]
+        // Slot 1 (bit 0 == 1): AA:BB:CC:DD:EE:FF -> wire order [BB, AA, CC, FF, EE, DD]
+        let mut raw: [u8; 26] = [
             0xFF, 0xFF, 0x16, 0x01, 0x01, 0x51, 0x20, 0x94, // Right: 20% charging (0x80 | 20)
             0x0F, // Left: 15% not charging
             0xFF, // Case: unknown
             0x11, 0x22, 0x33, // model bytes
-            0xBB, 0xAA, 0xCC, 0xFF, 0xEE, 0xDD, // right_addr
+            0x22, 0x11, 0x33, 0x66, 0x55, 0x44, // slot 0 addr
             0x07, // seq
-            0xBB, 0xAA, 0xCC, 0xFF, 0xEE, 0xDD, // left_addr
+            0xBB, 0xAA, 0xCC, 0xFF, 0xEE, 0xDD, // slot 1 addr
         ];
-        let adv = FastConnectAdvert::parse_manufacturer_data(&raw).unwrap();
-        assert_eq!(adv.record_type, 0x01);
-        assert_eq!(adv.battery.right.percent, Some(20));
-        assert_eq!(adv.battery.right.charging, Some(true));
-        assert_eq!(adv.battery.left.percent, Some(15));
-        assert_eq!(adv.battery.left.charging, Some(false));
-        assert_eq!(adv.battery.case.percent, None);
-        assert_eq!(adv.battery.case.charging, None);
-        assert_eq!(adv.edr_address, Some(0xAA_BB_CC_DD_EE_FF));
-        assert_eq!(adv.sequence, 0x07);
+        let adv_slot1 = FastConnectAdvert::parse_manufacturer_data(&raw).unwrap();
+        assert_eq!(adv_slot1.record_type, 0x01);
+        assert_eq!(adv_slot1.battery.right.percent, Some(20));
+        assert_eq!(adv_slot1.battery.right.charging, Some(true));
+        assert_eq!(adv_slot1.battery.left.percent, Some(15));
+        assert_eq!(adv_slot1.battery.left.charging, Some(false));
+        assert_eq!(adv_slot1.battery.case.percent, None);
+        assert_eq!(adv_slot1.battery.case.charging, None);
+        assert_eq!(adv_slot1.edr_address, Some(0xAA_BB_CC_DD_EE_FF));
+        assert_eq!(adv_slot1.sequence, 0x07);
+        assert!(!adv_slot1.paired);
+
+        // Bit 0 == 0 selects slot 0 and V3 marker 0x17 is also accepted.
+        raw[2] = 0x17;
+        raw[5] = 0x50;
+        let adv_slot0 = FastConnectAdvert::parse_manufacturer_data(&raw).unwrap();
+        assert_eq!(adv_slot0.edr_address, Some(0x11_22_33_44_55_66));
     }
 
     #[test]

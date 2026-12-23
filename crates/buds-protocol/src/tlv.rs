@@ -1,4 +1,4 @@
-//! Three distinct TLV codecs:
+//! Two distinct TLV codecs:
 //! - [`DeviceConfigTlv`] (`0xF2`, `0xF3` resp, `0xF4`): 2-byte BE type, `len = 2 + value.len()`,
 //!   with special `0x0034` big-data handling (`[len][00][34][inner_len_hi][inner_len_lo][inner...]`).
 //! - [`ShortTlv`] (`0x02` target-info resp, `0x08` vendor params, `0x09` run-info resp, `0x0E` status):
@@ -74,7 +74,7 @@ impl DeviceConfigTlv {
                 }
                 let inner_len = usize::from(u16::from_be_bytes([buf[idx + 3], buf[idx + 4]]));
                 if len != 0
-                    && !(len == u8::MAX && 4 + inner_len >= usize::from(u8::MAX))
+                    && len != u8::MAX
                     && usize::from(len) != 4 + inner_len
                     && usize::from(len) != 2 + inner_len
                 {
@@ -214,6 +214,16 @@ mod tests {
         assert_eq!(tlvs.len(), 1);
         assert_eq!(tlvs[0].config_id, BIG_DATA_CONFIG_ID);
         assert_eq!(tlvs[0].value, vec![0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn decodes_big_data_0x0034_with_ff_sentinel_and_short_inner_len() {
+        let raw = [0xFF, 0x00, 0x34, 0x00, 0x02, 0xAA, 0xBB];
+        let tlvs = DeviceConfigTlv::decode_all(&raw).unwrap();
+        assert_eq!(
+            tlvs,
+            vec![DeviceConfigTlv::new(BIG_DATA_CONFIG_ID, vec![0xAA, 0xBB])]
+        );
     }
 
     #[test]

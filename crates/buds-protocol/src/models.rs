@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct BatteryCell {
     /// Percentage `0..=100`, or `None` when absent/unknown (`0xFF` or `> 100`).
     pub percent: Option<u8>,
-    /// Charging bit (only populated from authenticated RCSP battery arrays, never from `0xFD2D` adv).
+    /// Charging bit (populated from authenticated RCSP battery arrays and `0xFF` passive adverts; `None` for `0xFD2D`).
     pub charging: Option<bool>,
 }
 
@@ -238,7 +238,7 @@ pub fn anc_level_label(wire: u8) -> String {
         1 => "Light".to_string(),
         2 => "Deep".to_string(),
         3 => "Adaptive".to_string(),
-        4 => "Anti-wind".to_string(),
+        4 => "Wind resistance".to_string(),
         5 => "Deep+".to_string(),
         other => format!("Level {}", usize::from(other) + 1),
     }
@@ -292,6 +292,9 @@ impl CommuteMode {
 pub enum EqPreset {
     Balanced = 0,
     Vocal = 1,
+    Rock = 2,
+    LegacyClassic = 3,
+    Pop = 4,
     BassBoost = 5,
     TrebleBoost = 6,
     VolumeBoost = 7,
@@ -322,6 +325,9 @@ impl EqPreset {
         match v {
             0 => Some(Self::Balanced),
             1 => Some(Self::Vocal),
+            2 => Some(Self::Rock),
+            3 => Some(Self::LegacyClassic),
+            4 => Some(Self::Pop),
             5 => Some(Self::BassBoost),
             6 => Some(Self::TrebleBoost),
             7 => Some(Self::VolumeBoost),
@@ -348,7 +354,9 @@ impl EqPreset {
             Self::TrebleBoost => "Enhance treble",
             Self::VolumeBoost => "Boost volume",
             Self::Personalized => "Custom",
-            Self::Classic => "Classic",
+            Self::Rock => "Rock",
+            Self::Pop => "Pop",
+            Self::Classic | Self::LegacyClassic => "Classic",
             Self::Legendary => "Audiophile",
             Self::Soothing => "Decrease bass",
             Self::Harman => "Harman AudioEFX",
