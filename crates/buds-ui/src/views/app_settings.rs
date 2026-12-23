@@ -59,7 +59,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         settings_toggle_row(
             glyphs::NOTIFICATIONS,
             "Low-battery notifications",
-            "Notify when an earbud or the charging case drops to 20% or below",
+            "Notify when an earphone or the charging case drops to 20% or below",
             prefs.low_battery_notifications,
             true,
             ctx.callback(AppMessage::SetLowBatteryNotifications),

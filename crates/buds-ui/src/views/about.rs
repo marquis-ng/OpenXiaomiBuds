@@ -1,10 +1,10 @@
 //! Dedicated About earphones detail page.
 //!
-//! Displays 4 device information rows in order:
+//! Displays up to 4 device information rows in order:
 //! 1. Model (sales model number from Xiaomi cloud catalog, e.g. `M2549E1`)
 //! 2. MAC address
 //! 3. Firmware version
-//! 4. Serial No.
+//! 4. Serial No. (shown when reported via `0x0065`)
 
 use windows_reactor::{
     Grid, GridLength, HorizontalAlignment, KeyedView, TextBlock, VerticalAlignment, View, keyed,

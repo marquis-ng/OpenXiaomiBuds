@@ -179,7 +179,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         let fit_btn_label = if state.fit_testing {
             "Stop"
         } else if state.fit_result.is_some() {
-            "Test again"
+            "Start over"
         } else {
             "Start"
         };
@@ -217,7 +217,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                         .height(16.0)
                         .vertical_alignment(VerticalAlignment::Center),
                     TextBlock::new()
-                        .text("Testing fit… Keep both earphones in your ears until the sound finishes.")
+                        .text("Testing… Keep the earphones in your ears.")
                         .font_size(12.0)
                         .opacity(0.75)
                         .text_wrapping(TextWrapping::WrapWholeWords)

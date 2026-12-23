@@ -1,9 +1,10 @@
 //! Sound page (desktop detail pane):
 //! - Equalizer `Audio balance` uses a right-aligned Fluent `ComboBox` (`Balanced sound`, `Enhance bass`,
 //!   `Enhance treble`, `Enhance voice`, `Custom`)
-//! - Selecting `Custom` reveals the vertical 10-band Custom EQ (`0x37`) graphic equalizer + Reset
+//! - Selecting `Custom` reveals the vertical Custom EQ (`0x37`) graphic equalizer (10 bands by
+//!   default, horizontally scrollable when a model exposes >10 bands) + Reset
 //! - Dimensional audio (`0x1D`/`0x1E`), Audio mode (`0x68`), Head tracking, Scene rendering (`0x36`),
-//!   Immersive sound prompts (`0x3A`), Notification sound volume (`0xA1`)
+//!   Immersive sound (`0x24`), Notification sound (`0x3A`), Notification sound volume (`0xA1`)
 //! - Adaptive audio: Adaptive sound (`0x29`), Adaptive volume (`0x48`), Enhanced sound (`0x59`)
 
 use buds_protocol::commands::config_id;
@@ -261,7 +262,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     if state.can_write_config(config_id::NOTIFICATION_VOLUME) {
         let vol = state.notification_volume.unwrap_or_default();
         rows.push(keyed(
-            "audio-notif-volume",
+            format!("audio-notif-volume-{}", state.slider_revert_gen),
             render_notification_volume_card(vol, ctx),
         ));
     }
@@ -325,7 +326,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         return TabBody::Centered(empty_state(
             glyphs::SOUND,
             "No audio settings available",
-            "This earphone model doesn't expose equalizer or spatial audio controls.",
+            "This earphone model doesn't expose equalizer or dimensional audio controls.",
         ));
     }
 
@@ -369,6 +370,7 @@ fn render_notification_volume_card(
         .maximum(max_val)
         .step_frequency(1.0)
         .value(f64::from(current))
+        .is_enabled(vol.max > vol.min)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .on_value_changed(ctx.callback(move |val: f64| {
             #[allow(clippy::cast_sign_loss)]
@@ -446,6 +448,7 @@ fn render_custom_eq_editor(
             bound_f64,
             SLIDER_HEIGHT,
             enabled,
+            state.slider_revert_gen,
             ctx,
         );
     }
@@ -513,6 +516,7 @@ fn render_eq_db_scale(bound: u8, slider_height: f64) -> Grid {
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_eq_band_cells(
     items: &mut Vec<KeyedView>,
     idx: usize,
@@ -520,6 +524,7 @@ fn push_eq_band_cells(
     bound_f64: f64,
     slider_height: f64,
     enabled: bool,
+    slider_revert_gen: u64,
     ctx: &mut ViewContext<BudsDashboard>,
 ) {
     let freq_text = if band.freq_hz >= 1000 {
@@ -576,6 +581,9 @@ fn push_eq_band_cells(
         .grid_column(col);
 
     items.push(keyed(format!("eq-gain-{idx}"), gain_label));
-    items.push(keyed(format!("eq-slider-{idx}"), slider));
+    items.push(keyed(
+        format!("eq-slider-{idx}-{slider_revert_gen}"),
+        slider,
+    ));
     items.push(keyed(format!("eq-freq-{idx}"), freq_label));
 }

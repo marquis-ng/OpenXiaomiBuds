@@ -221,21 +221,25 @@ fn render_side_panel(
             settings_card_group(cycle_rows),
         ));
 
-        let helper_text = if side_uses_cycle {
-            "Select at least two modes to cycle through."
+        let long_press_editable =
+            !has_gestures || long_press.is_none_or(|e| e.action_for(side).is_some());
+        if let Some(helper_text) = if side_enabled {
+            Some("Select at least two options")
+        } else if long_press_editable && !side_uses_cycle {
+            Some("Set Press and hold to Noise cancellation to customize these modes.")
         } else {
-            "Set Press and hold to Noise cancellation to customize these modes."
-        };
-
-        body_rows.push(keyed(
-            format!("gestures-cycle-helper-{side_key}"),
-            TextBlock::new()
-                .text(helper_text)
-                .font_size(12.0)
-                .text_wrapping(TextWrapping::WrapWholeWords)
-                .opacity(0.60)
-                .margin(Thickness::new(2.0, 4.0, 2.0, 0.0)),
-        ));
+            None
+        } {
+            body_rows.push(keyed(
+                format!("gestures-cycle-helper-{side_key}"),
+                TextBlock::new()
+                    .text(helper_text)
+                    .font_size(12.0)
+                    .text_wrapping(TextWrapping::WrapWholeWords)
+                    .opacity(0.60)
+                    .margin(Thickness::new(2.0, 4.0, 2.0, 0.0)),
+            ));
+        }
     }
 
     let inactive_x = match side {

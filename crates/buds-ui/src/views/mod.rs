@@ -51,7 +51,6 @@ const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
 const BG_HOTKEY_IDLE_DISCONNECT: Duration = Duration::from_secs(5);
 const AUTO_CONNECT_MIN_BACKOFF_SECS: u64 = 15;
 const AUTO_CONNECT_MAX_BACKOFF_SECS: u64 = 45;
-const AUTO_CONNECT_RETRY_DELAYS_SECS: &[u64] = &[3, 8, 20];
 const APP_ICON_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.ico"));
 const TITLEBAR_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/titlebar_icon.png"));
 
@@ -136,7 +135,7 @@ pub(crate) fn page_title(title: &str) -> View {
         .into()
 }
 
-/// Windows 11 `3px` vertical accent selection pill used in the Devices flyout.
+/// Windows 11 `3px` vertical accent selection pill used in the Devices flyout and navigation rail.
 pub(crate) fn accent_pill_indicator(selected: bool, height: f64) -> Border {
     Border::new()
         .width(3.0)
@@ -210,7 +209,7 @@ pub(crate) fn loading_state(label: &str) -> View {
         .into()
 }
 
-/// Shared disconnected / connecting empty state matching Xiaomi Earbuds verbatim strings.
+/// Shared disconnected / connecting empty state (title matches Xiaomi Earbuds; subtitle uses desktop sidebar wording).
 pub(crate) fn disconnected_empty_state(state: &AppState, glyph: &str) -> View {
     if state.is_connecting() {
         loading_state("Connecting…")
@@ -218,7 +217,7 @@ pub(crate) fn disconnected_empty_state(state: &AppState, glyph: &str) -> View {
         empty_state(
             glyph,
             "Earphones are disconnected",
-            "Open the charging case or click Reconnect in the sidebar.",
+            "Open the charging case or click Disconnected in the sidebar.",
         )
     }
 }
@@ -555,6 +554,8 @@ fn bool_config_requires_both_worn(id: u16) -> bool {
     id == config_id::PERSONALIZED_ANC
 }
 
+type PendingOsConnUpdate = (String, Option<u64>, buds_transport::TransportKind, bool);
+
 /// Root `WinUI` 3 dashboard component.
 #[derive(Default)]
 pub struct BudsDashboard {
@@ -568,7 +569,6 @@ pub struct BudsDashboard {
     start_minimized: bool,
     in_background: bool,
     pending_hotkey_cycles: u8,
-    bg_battery_peek: bool,
     bg_idle_timer: Option<ComponentTimer>,
     bg_idle_gen: u64,
     last_noise_drag: Option<Instant>,
@@ -576,16 +576,18 @@ pub struct BudsDashboard {
     last_notif_vol_drag: Option<Instant>,
     last_auto_connect_at: Option<Instant>,
     auto_connect_backoff_secs: u64,
-    auto_connect_retry_timer: Option<ComponentTimer>,
-    auto_connect_retry_gen: u64,
-    auto_connect_retry_attempts: usize,
     pending_os_connect_mac: Option<u64>,
+    refresh_in_flight: usize,
+    pending_os_conn_updates: Vec<PendingOsConnUpdate>,
 }
 
 impl BudsDashboard {
-    fn send_worker(&self, cmd: WorkerCommand) {
+    fn send_worker(&mut self, cmd: WorkerCommand) {
         if let Some(b) = &self.bridge {
-            b.send(cmd);
+            if matches!(cmd, WorkerCommand::RefreshDevices) {
+                self.refresh_in_flight = self.refresh_in_flight.saturating_add(1);
+            }
+            b.send(self.state.session_generation, cmd);
         }
     }
 
@@ -640,40 +642,6 @@ impl BudsDashboard {
         self.bg_idle_timer = None;
     }
 
-    fn cancel_connect_retry(&mut self) {
-        self.auto_connect_retry_gen = self.auto_connect_retry_gen.wrapping_add(1);
-        self.auto_connect_retry_timer = None;
-        self.auto_connect_retry_attempts = 0;
-    }
-
-    fn schedule_connect_retry(&mut self, ctx: &ComponentContext<Self>, for_bg_peek: bool) {
-        let Some(&delay_secs) =
-            AUTO_CONNECT_RETRY_DELAYS_SECS.get(self.auto_connect_retry_attempts)
-        else {
-            return;
-        };
-        let selected_os_connected = self
-            .state
-            .selected_device_id
-            .as_deref()
-            .and_then(|id| self.state.paired_devices.iter().find(|d| d.id == id))
-            .is_some_and(|d| d.is_connected);
-        if !selected_os_connected {
-            return;
-        }
-        if self.in_background && !(for_bg_peek && self.state.prefs.low_battery_notifications) {
-            return;
-        }
-        self.auto_connect_retry_attempts += 1;
-        self.auto_connect_retry_gen = self.auto_connect_retry_gen.wrapping_add(1);
-        let retry_gen = self.auto_connect_retry_gen;
-        self.bg_battery_peek = for_bg_peek && self.in_background;
-        self.auto_connect_retry_timer = Some(ctx.set_timeout(
-            Duration::from_secs(delay_secs),
-            AppMessage::RetryAutoConnect(retry_gen),
-        ));
-    }
-
     fn can_switch_noise_mode(&self) -> bool {
         self.state.is_connected()
             && (self.state.initial_probe_done
@@ -685,10 +653,10 @@ impl BudsDashboard {
 
     fn disconnect_to_idle(&mut self) {
         self.pending_hotkey_cycles = 0;
-        self.bg_battery_peek = false;
         self.cancel_bg_idle_disconnect();
         self.clear_banner();
         self.state.reset_device_state(true);
+        self.state.battery = BatterySnapshot::default();
         self.state.fit_test_generation = self.state.fit_test_generation.wrapping_add(1);
         self.state.session_generation = self.state.session_generation.wrapping_add(1);
         let generation = self.state.session_generation;
@@ -743,8 +711,6 @@ impl BudsDashboard {
             && self.state.selected_device_id.as_deref() != Some(active.id.as_str())
         {
             let dev = active.clone();
-            self.cancel_connect_retry();
-            self.bg_battery_peek = false;
             self.pending_hotkey_cycles = 1;
             self.connect_device(dev);
             return;
@@ -753,13 +719,11 @@ impl BudsDashboard {
             if self.can_switch_noise_mode() {
                 self.apply_noise_cycle_steps(1, ctx);
             } else {
-                self.bg_battery_peek = false;
                 self.pending_hotkey_cycles = self.pending_hotkey_cycles.saturating_add(1).min(3);
             }
             return;
         }
         if self.state.is_connecting() {
-            self.bg_battery_peek = false;
             self.pending_hotkey_cycles = self.pending_hotkey_cycles.saturating_add(1).min(3);
             return;
         }
@@ -780,8 +744,6 @@ impl BudsDashboard {
             })
             .cloned();
         if let Some(dev) = target {
-            self.cancel_connect_retry();
-            self.bg_battery_peek = false;
             self.pending_hotkey_cycles = 1;
             self.connect_device(dev);
         }
@@ -792,7 +754,6 @@ impl BudsDashboard {
             return;
         }
         self.in_background = true;
-        self.cancel_connect_retry();
         self.disconnect_to_idle();
     }
 
@@ -801,9 +762,7 @@ impl BudsDashboard {
             return;
         }
         self.in_background = false;
-        self.bg_battery_peek = false;
         self.cancel_bg_idle_disconnect();
-        self.cancel_connect_retry();
         self.auto_connect_backoff_secs = 0;
         if !self.state.is_connected() && !self.state.is_connecting() {
             self.state.auto_connect_attempted = false;
@@ -853,12 +812,12 @@ impl BudsDashboard {
     }
 
     fn connect_device(&mut self, dev: PairedDevice) {
+        self.cancel_bg_idle_disconnect();
         let same_device = self.state.selected_device_id.as_deref() == Some(dev.id.as_str());
         self.state.session_generation = self.state.session_generation.wrapping_add(1);
         let generation = self.state.session_generation;
         self.state.reset_device_state(same_device);
         self.state.battery = BatterySnapshot::default();
-        self.state.battery_from_advert_only = false;
         // Match official Xiaomi Earbuds: start from the OS Bluetooth paired device name,
         // then let GET/SET 0x0008 (DEVICE_NAME) update it once connected.
         if !dev.name.trim().is_empty() {
@@ -871,6 +830,8 @@ impl BudsDashboard {
             .filter(|n| !n.trim().is_empty())
         {
             self.state.device_name = name.to_string();
+        } else {
+            self.state.device_name = "Xiaomi Earbuds".to_string();
         }
         self.state.selected_device_id = Some(dev.id.clone());
         self.state.persisted_device_id = Some(dev.id.clone());
@@ -900,7 +861,6 @@ impl BudsDashboard {
             .find(|d| d.id == id)
             .cloned()
         {
-            self.cancel_connect_retry();
             self.connect_device(dev);
         }
     }
@@ -913,7 +873,6 @@ impl BudsDashboard {
             .and_then(|id| self.state.paired_devices.iter().find(|d| d.id == id))
             .cloned();
         if let Some(dev) = selected {
-            self.cancel_connect_retry();
             self.connect_device(dev);
         } else {
             self.show_banner(
@@ -928,7 +887,7 @@ impl BudsDashboard {
     fn handle_user_action(&mut self, msg: AppMessage, ctx: &ComponentContext<Self>) {
         match msg {
             AppMessage::SelectTab(tab) => {
-                // Stop Find your earphones alarm when navigating away from Settings (mirrors FindDeviceFragment.onDestroy).
+                // Stop active Find your earphones ringing, cancel fit tests, and dismiss transient dialogs when leaving More features.
                 if self.state.active_tab == ActiveTab::Settings && tab != ActiveTab::Settings {
                     if self.state.find_ringing.is_some() {
                         self.state.find_ringing = None;
@@ -1034,6 +993,8 @@ impl BudsDashboard {
                         self.state.shortcut_draft = Some(draft);
                         self.state.shortcut_draft_invalid = true;
                     }
+                } else {
+                    self.state.shortcut_draft_invalid = true;
                 }
             }
             AppMessage::SetLowBatteryNotifications(enabled) => {
@@ -1082,33 +1043,11 @@ impl BudsDashboard {
                 );
             }
             AppMessage::BackgroundIdleDisconnect(idle_gen) => {
-                if idle_gen == self.bg_idle_gen && self.in_background {
+                if idle_gen == self.bg_idle_gen
+                    && self.in_background
+                    && self.pending_hotkey_cycles == 0
+                {
                     self.disconnect_to_idle();
-                }
-            }
-            AppMessage::RetryAutoConnect(retry_gen) => {
-                if retry_gen != self.auto_connect_retry_gen {
-                    return;
-                }
-                self.auto_connect_retry_timer = None;
-                if self.state.is_connected() || self.state.is_connecting() {
-                    return;
-                }
-                if self.in_background
-                    && !(self.bg_battery_peek && self.state.prefs.low_battery_notifications)
-                {
-                    return;
-                }
-                if let Some(dev) = self
-                    .state
-                    .selected_device_id
-                    .as_deref()
-                    .and_then(|id| self.state.paired_devices.iter().find(|d| d.id == id))
-                    .filter(|d| d.is_connected)
-                    .cloned()
-                {
-                    self.last_auto_connect_at = Some(Instant::now());
-                    self.connect_device(dev);
                 }
             }
             AppMessage::ClearCache => match crate::cloud::clear_cache() {
@@ -1134,7 +1073,6 @@ impl BudsDashboard {
             }
             AppMessage::RefreshDevices => {
                 self.clear_banner();
-                self.cancel_connect_retry();
                 self.auto_connect_backoff_secs = 0;
                 if self.state.show_retry_controls() {
                     self.state.auto_connect_attempted = false;
@@ -1219,27 +1157,25 @@ impl BudsDashboard {
                     return;
                 }
                 *slot = enabled;
-                if enabled && id == config_id::SMART_DENOISE && self.state.auto_noise {
-                    self.state.auto_noise = false;
-                    if self.state.can_write_config(config_id::AUTO_NOISE) {
-                        self.send_worker(WorkerCommand::WriteConfig {
-                            config_id: config_id::AUTO_NOISE,
-                            value: vec![0],
-                        });
-                    }
-                } else if enabled && id == config_id::AUTO_NOISE && self.state.smart_denoise {
-                    self.state.smart_denoise = false;
-                    if self.state.can_write_config(config_id::SMART_DENOISE) {
-                        self.send_worker(WorkerCommand::WriteConfig {
-                            config_id: config_id::SMART_DENOISE,
-                            value: vec![0],
-                        });
-                    }
-                }
+                let clear_peer =
+                    if enabled && id == config_id::SMART_DENOISE && self.state.auto_noise {
+                        self.state.auto_noise = false;
+                        self.state
+                            .can_write_config(config_id::AUTO_NOISE)
+                            .then_some(config_id::AUTO_NOISE)
+                    } else if enabled && id == config_id::AUTO_NOISE && self.state.smart_denoise {
+                        self.state.smart_denoise = false;
+                        self.state
+                            .can_write_config(config_id::SMART_DENOISE)
+                            .then_some(config_id::SMART_DENOISE)
+                    } else {
+                        None
+                    };
                 self.clear_banner();
                 self.send_worker(WorkerCommand::WriteConfig {
                     config_id: id,
                     value: vec![u8::from(enabled)],
+                    clear_peer,
                 });
             }
             AppMessage::SetCommuteMode(mode) => {
@@ -1444,6 +1380,7 @@ impl BudsDashboard {
         self.state.rename_draft.clear();
         if trimmed.is_empty()
             || trimmed.len() > MAX_DEVICE_NAME_BYTES
+            || trimmed.contains('\0')
             || trimmed == self.state.device_name
         {
             return;
@@ -1490,6 +1427,7 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::WriteConfig {
                     config_id: config_id::GESTURE_REMAP,
                     value,
+                    clear_peer: None,
                 });
             }
             AppMessage::SetNoiseCycleMode {
@@ -1531,6 +1469,7 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::WriteConfig {
                     config_id: config_id::GESTURE_NOISE_CYCLE,
                     value,
+                    clear_peer: None,
                 });
             }
             _ => {}
@@ -1561,6 +1500,7 @@ impl BudsDashboard {
             }
             AppMessage::SetCustomEqBand { index, gain_db } => {
                 if !self.state.can_write_config(config_id::CUSTOM_EQ)
+                    || self.state.custom_eq.is_none()
                     || self.state.spatial.spatial_enabled()
                     || self.state.eq_preset != EqPreset::Personalized
                 {
@@ -1628,12 +1568,12 @@ impl BudsDashboard {
                     return;
                 }
                 let mut next = self.state.spatial.with_spatial_enabled(enabled);
-                if enabled && next.virtual_surround_enabled() {
+                let disable_virtual_surround = if enabled && next.virtual_surround_enabled() {
                     next = next.with_virtual_surround(false);
-                    if self.state.can_write_config(config_id::VIRTUAL_SURROUND) {
-                        self.send_worker(WorkerCommand::SetVirtualSurround(false));
-                    }
-                }
+                    self.state.can_write_config(config_id::VIRTUAL_SURROUND)
+                } else {
+                    false
+                };
                 self.state.spatial = next;
                 let scene = if enabled {
                     if self.state.spatial_audio_mode == SpatialAudioMode::Xiaomi
@@ -1653,6 +1593,7 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::SetSpatial {
                     config: next,
                     scene,
+                    disable_virtual_surround,
                 });
             }
             AppMessage::SetSpatialAudioMode(mode) => {
@@ -1679,6 +1620,7 @@ impl BudsDashboard {
                     || self.state.spatial_audio_mode != SpatialAudioMode::Xiaomi
                     || self.state.bluetooth_96k_blocked
                 {
+                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
                     return;
                 }
                 let next = self.state.spatial.with_head_tracking(enabled);
@@ -1687,6 +1629,7 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::SetSpatial {
                     config: next,
                     scene: SpatialSceneSync::Unchanged,
+                    disable_virtual_surround: false,
                 });
             }
             AppMessage::SetVirtualSurround(enabled) => {
@@ -1696,26 +1639,27 @@ impl BudsDashboard {
                 {
                     return;
                 }
-                if enabled
+                let (restore_spatial, restore_scene) = if enabled
                     && self.state.spatial.spatial_enabled()
                     && self.state.can_write_config(config_id::SPATIAL_AUDIO)
                 {
-                    let spatial_off = self
-                        .state
-                        .spatial
+                    let prev_spatial = self.state.spatial;
+                    let prev_scene = self.state.scene;
+                    self.state.spatial = prev_spatial
                         .with_spatial_enabled(false)
-                        .with_virtual_surround(false);
-                    self.state.spatial = spatial_off.with_virtual_surround(true);
+                        .with_virtual_surround(true);
                     self.state.scene = None;
-                    self.send_worker(WorkerCommand::SetSpatial {
-                        config: spatial_off,
-                        scene: SpatialSceneSync::Clear,
-                    });
+                    (Some(prev_spatial), prev_scene)
                 } else {
                     self.state.spatial = self.state.spatial.with_virtual_surround(enabled);
-                }
+                    (None, None)
+                };
                 self.clear_banner();
-                self.send_worker(WorkerCommand::SetVirtualSurround(enabled));
+                self.send_worker(WorkerCommand::SetVirtualSurround {
+                    enabled,
+                    restore_spatial,
+                    restore_scene,
+                });
             }
             AppMessage::SetScene(scene) => {
                 let scene = *scene;
@@ -1735,7 +1679,27 @@ impl BudsDashboard {
         }
     }
 
-    fn on_devices_loaded(&mut self, list: Vec<PairedDevice>) {
+    fn apply_pending_os_conn_updates(&mut self, list: &mut [PairedDevice]) {
+        self.refresh_in_flight = self.refresh_in_flight.saturating_sub(1);
+        let pending = if self.refresh_in_flight == 0 {
+            std::mem::take(&mut self.pending_os_conn_updates)
+        } else {
+            self.pending_os_conn_updates.clone()
+        };
+        for (device_id, mac_address, transport, connected) in pending {
+            for dev in &mut *list {
+                let is_match = dev.id == device_id
+                    || mac_address
+                        .is_some_and(|m| dev.edr_address == Some(m) || dev.ble_address == Some(m));
+                if is_match {
+                    dev.set_endpoint_connected(transport, connected);
+                }
+            }
+        }
+    }
+
+    fn on_devices_loaded(&mut self, mut list: Vec<PairedDevice>) {
+        self.apply_pending_os_conn_updates(&mut list);
         self.state.paired_devices = list;
         let still_exists = self
             .state
@@ -1760,7 +1724,6 @@ impl BudsDashboard {
             let next_name = preferred.map(|d| d.name.clone());
             self.state.reset_device_state(false);
             self.state.battery = BatterySnapshot::default();
-            self.state.battery_from_advert_only = false;
             self.state.selected_device_id = next_id;
             if let Some(name) = next_name {
                 self.state.device_name = name;
@@ -1772,8 +1735,12 @@ impl BudsDashboard {
         // Always couple earbud artwork to the selected device name, even before/without connection.
         self.sync_cloud_device_and_image();
 
+        if self.in_background {
+            self.pending_os_connect_mac = None;
+            return;
+        }
+
         if let Some(mac) = self.pending_os_connect_mac.take()
-            && (!self.in_background || self.state.prefs.low_battery_notifications)
             && !self.state.is_connected()
             && !self.state.is_connecting()
             && let Some(target) = self
@@ -1783,32 +1750,10 @@ impl BudsDashboard {
                 .find(|d| d.edr_address == Some(mac) || d.ble_address == Some(mac))
                 .cloned()
         {
-            self.cancel_connect_retry();
             self.state.auto_connect_attempted = true;
             self.auto_connect_backoff_secs = 0;
             self.last_auto_connect_at = Some(Instant::now());
-            self.bg_battery_peek = self.in_background;
             self.connect_device(target);
-            return;
-        }
-
-        if self.in_background {
-            if self.state.prefs.low_battery_notifications
-                && !self.state.auto_connect_attempted
-                && !self.state.is_connected()
-                && !self.state.is_connecting()
-                && let Some(target) = self
-                    .state
-                    .paired_devices
-                    .iter()
-                    .find(|d| d.is_connected)
-                    .cloned()
-            {
-                self.cancel_connect_retry();
-                self.state.auto_connect_attempted = true;
-                self.bg_battery_peek = true;
-                self.connect_device(target);
-            }
             return;
         }
 
@@ -1860,6 +1805,10 @@ impl BudsDashboard {
             }
             AppMessage::DevicesLoaded(list) => self.on_devices_loaded(list),
             AppMessage::RefreshDevicesFailed(err) => {
+                self.refresh_in_flight = self.refresh_in_flight.saturating_sub(1);
+                if self.refresh_in_flight == 0 {
+                    self.pending_os_conn_updates.clear();
+                }
                 self.show_banner(
                     ctx,
                     BannerSeverity::Error,
@@ -1869,8 +1818,17 @@ impl BudsDashboard {
             AppMessage::OsDeviceConnectionChanged {
                 device_id,
                 mac_address,
+                transport,
                 connected,
             } => {
+                if self.refresh_in_flight > 0 && self.pending_os_conn_updates.len() < 64 {
+                    self.pending_os_conn_updates.push((
+                        device_id.clone(),
+                        mac_address,
+                        transport,
+                        connected,
+                    ));
+                }
                 let mut matched = None;
                 for dev in &mut self.state.paired_devices {
                     let is_match = dev.id == device_id
@@ -1878,34 +1836,32 @@ impl BudsDashboard {
                             dev.edr_address == Some(m) || dev.ble_address == Some(m)
                         });
                     if is_match {
-                        dev.is_connected = connected;
+                        dev.set_endpoint_connected(transport, connected);
                         if matched.is_none() {
                             matched = Some(dev.clone());
                         }
                     }
                 }
                 if !connected {
-                    if matched.as_ref().is_some_and(|dev| {
-                        self.state.selected_device_id.as_deref() == Some(dev.id.as_str())
-                    }) {
-                        self.cancel_connect_retry();
-                    }
                     return;
                 }
                 if let Some(ref dev) = matched {
-                    self.low_battery_tracker.on_device_reconnected(&dev.id);
+                    let is_active_session = (self.state.is_connected()
+                        || self.state.is_connecting())
+                        && self.state.selected_device_id.as_deref() == Some(dev.id.as_str());
+                    if !is_active_session {
+                        self.low_battery_tracker.on_device_reconnected(&dev.id);
+                    }
                 }
                 if self.state.is_connected() || self.state.is_connecting() {
                     return;
                 }
-                if self.in_background && !self.state.prefs.low_battery_notifications {
+                if self.in_background {
                     return;
                 }
                 if let Some(dev) = matched {
-                    self.cancel_connect_retry();
                     self.auto_connect_backoff_secs = 0;
                     self.last_auto_connect_at = Some(Instant::now());
-                    self.bg_battery_peek = self.in_background;
                     self.connect_device(dev);
                 } else if mac_address.is_some() {
                     self.pending_os_connect_mac = mac_address;
@@ -1944,14 +1900,31 @@ impl BudsDashboard {
                     .or_else(|| {
                         // Many Xiaomi/Redmi buds broadcast `0xFD2D` from a rotating RPA BLE
                         // address when the case opens; fall back to a unique paired-device
-                        // `(vid, pid)` match from `device_cache.json`.
+                        // `(vid, pid)` match across `device_cache.json` and `cloud_catalog`.
                         if vendor_id == 0 || product_id == 0 {
                             return None;
                         }
+                        let adv_cloud = self
+                            .state
+                            .cloud_catalog
+                            .as_ref()
+                            .and_then(|cat| cat.find_by_vid_pid(vendor_id, product_id));
                         let mut matches = self.state.paired_devices.iter().filter(|d| {
-                            self.state.device_visual_cache.get(&d.id).is_some_and(|c| {
-                                c.vid == Some(vendor_id) && c.pid == Some(product_id)
-                            })
+                            let cache_match =
+                                self.state.device_visual_cache.get(&d.id).is_some_and(|c| {
+                                    c.vid == Some(vendor_id) && c.pid == Some(product_id)
+                                });
+                            let catalog_match = adv_cloud.is_some_and(|adv_dev| {
+                                self.state
+                                    .cloud_catalog
+                                    .as_ref()
+                                    .and_then(|cat| cat.find_by_name(&d.name))
+                                    .is_some_and(|cand| {
+                                        cand.vid.eq_ignore_ascii_case(&adv_dev.vid)
+                                            && cand.pid.eq_ignore_ascii_case(&adv_dev.pid)
+                                    })
+                            });
+                            cache_match || catalog_match
                         });
                         let first = matches.next()?;
                         if matches.next().is_some() {
@@ -1964,7 +1937,11 @@ impl BudsDashboard {
                     || battery.right.percent.is_some()
                     || battery.case.percent.is_some();
 
-                if !self.state.is_connected()
+                let is_active_connected_device = self.state.is_connected()
+                    && matched_device.as_ref().is_some_and(|(id, _)| {
+                        self.state.selected_device_id.as_deref() == Some(id.as_str())
+                    });
+                if !is_active_connected_device
                     && has_battery
                     && let Some((ref key, ref name)) = matched_device
                 {
@@ -1977,10 +1954,6 @@ impl BudsDashboard {
                     });
 
                 if !self.state.is_connected() && matches_selected {
-                    if has_battery {
-                        self.state.battery = battery;
-                        self.state.battery_from_advert_only = true;
-                    }
                     let cooldown_elapsed = self.last_auto_connect_at.is_none_or(|t| {
                         t.elapsed() >= Duration::from_secs(self.auto_connect_backoff_secs)
                     });
@@ -1995,7 +1968,6 @@ impl BudsDashboard {
                             .cloned()
                     {
                         self.last_auto_connect_at = Some(Instant::now());
-                        self.cancel_connect_retry();
                         self.connect_device(dev);
                     }
                 }
@@ -2008,7 +1980,6 @@ impl BudsDashboard {
                 color_type,
                 battery,
             } if generation == current_gen => {
-                self.cancel_connect_retry();
                 self.auto_connect_backoff_secs = 0;
                 self.last_noise_drag = None;
                 self.last_eq_drag = None;
@@ -2018,7 +1989,7 @@ impl BudsDashboard {
                 if let Some(sel_id) = self.state.selected_device_id.as_deref() {
                     for dev in &mut self.state.paired_devices {
                         if dev.id == sel_id {
-                            dev.is_connected = true;
+                            dev.set_endpoint_connected(transport, true);
                         }
                     }
                 }
@@ -2043,23 +2014,13 @@ impl BudsDashboard {
                 }
                 if let Some(bat) = battery {
                     self.state.battery = bat;
-                    self.state.battery_from_advert_only = false;
                     if let Some(key) = self.state.selected_device_id.clone() {
                         let name = self.state.device_name.clone();
                         self.maybe_notify_low_battery(&key, &name, bat);
                     }
                 }
-                if self.in_background {
-                    if self.pending_hotkey_cycles > 0 {
-                        self.bg_battery_peek = false;
-                        self.arm_bg_idle_disconnect(ctx);
-                    } else if self.bg_battery_peek {
-                        if battery.is_some() {
-                            self.disconnect_to_idle();
-                        } else {
-                            self.arm_bg_idle_disconnect(ctx);
-                        }
-                    }
+                if self.in_background && self.pending_hotkey_cycles > 0 {
+                    self.arm_bg_idle_disconnect(ctx);
                 }
             }
             AppMessage::RunInfoLoaded {
@@ -2078,8 +2039,6 @@ impl BudsDashboard {
                     if self.pending_hotkey_cycles > 0 && self.can_switch_noise_mode() {
                         let steps = std::mem::take(&mut self.pending_hotkey_cycles);
                         self.apply_noise_cycle_steps(steps, ctx);
-                    } else if self.in_background && self.bg_battery_peek {
-                        self.arm_bg_idle_disconnect(ctx);
                     }
                 }
                 if let Some(edr) = edr_address {
@@ -2097,9 +2056,7 @@ impl BudsDashboard {
             }
             AppMessage::ConnectUnreachable { generation } if generation == current_gen => {
                 self.state.session_generation = self.state.session_generation.wrapping_add(1);
-                let was_bg_peek = self.bg_battery_peek;
                 self.pending_hotkey_cycles = 0;
-                self.bg_battery_peek = false;
                 self.auto_connect_backoff_secs = (self.auto_connect_backoff_secs
                     + AUTO_CONNECT_MIN_BACKOFF_SECS)
                     .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
@@ -2118,12 +2075,12 @@ impl BudsDashboard {
                 {
                     self.state.device_image = DeviceImageState::Unavailable;
                 }
-                self.schedule_connect_retry(ctx, was_bg_peek);
+                self.cancel_bg_idle_disconnect();
             }
             AppMessage::SessionDisconnected { generation, reason } if generation == current_gen => {
                 self.state.session_generation = self.state.session_generation.wrapping_add(1);
                 self.pending_hotkey_cycles = 0;
-                self.bg_battery_peek = false;
+                self.cancel_bg_idle_disconnect();
                 tracing::debug!(%reason, "session disconnected");
                 self.last_noise_drag = None;
                 self.last_eq_drag = None;
@@ -2133,17 +2090,9 @@ impl BudsDashboard {
                 self.auto_connect_backoff_secs = self
                     .auto_connect_backoff_secs
                     .max(AUTO_CONNECT_MIN_BACKOFF_SECS);
-                if let Some(sel_id) = self.state.selected_device_id.as_deref() {
-                    for dev in &mut self.state.paired_devices {
-                        if dev.id == sel_id {
-                            dev.is_connected = false;
-                        }
-                    }
-                }
                 self.clear_banner();
                 self.state.reset_device_state(true);
                 self.state.battery = BatterySnapshot::default();
-                self.state.battery_from_advert_only = false;
                 self.state.fit_test_generation = self.state.fit_test_generation.wrapping_add(1);
                 if self.state.device_image_url.is_none()
                     && self.state.catalog_sync_done
@@ -2157,16 +2106,9 @@ impl BudsDashboard {
                 battery,
             } if generation == current_gen => {
                 self.state.battery = battery;
-                self.state.battery_from_advert_only = false;
                 if let Some(key) = self.state.selected_device_id.clone() {
                     let name = self.state.device_name.clone();
                     self.maybe_notify_low_battery(&key, &name, battery);
-                }
-                if self.in_background && self.bg_battery_peek {
-                    self.bg_battery_peek = false;
-                    if self.pending_hotkey_cycles == 0 {
-                        self.disconnect_to_idle();
-                    }
                 }
             }
             AppMessage::ConfigUpdated {
@@ -2299,11 +2241,10 @@ impl BudsDashboard {
                 self.last_eq_drag = None;
                 self.last_notif_vol_drag = None;
                 self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                self.state.slider_revert_gen = self.state.slider_revert_gen.wrapping_add(1);
                 if matches!(self.state.status, ConnectionStatus::Connecting) {
                     self.state.session_generation = self.state.session_generation.wrapping_add(1);
-                    let was_bg_peek = self.bg_battery_peek;
                     self.pending_hotkey_cycles = 0;
-                    self.bg_battery_peek = false;
                     self.auto_connect_backoff_secs = (self.auto_connect_backoff_secs
                         + AUTO_CONNECT_MIN_BACKOFF_SECS)
                         .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
@@ -2315,7 +2256,7 @@ impl BudsDashboard {
                     {
                         self.state.device_image = DeviceImageState::Unavailable;
                     }
-                    self.schedule_connect_retry(ctx, was_bg_peek);
+                    self.cancel_bg_idle_disconnect();
                 }
                 self.show_banner(ctx, BannerSeverity::Error, message);
             }
@@ -2335,8 +2276,8 @@ impl Component for BudsDashboard {
         let bridge = BluetoothBridge::spawn(move |msg| {
             let _ = bridge_completion.clone().complete(msg);
         });
-        bridge.send(WorkerCommand::SyncCatalog);
-        bridge.send(WorkerCommand::RefreshDevices);
+        bridge.send(0, WorkerCommand::SyncCatalog);
+        bridge.send(0, WorkerCommand::RefreshDevices);
 
         let mut state = AppState::default();
         let initial_bg = state.prefs.needs_background();
@@ -2363,7 +2304,7 @@ impl Component for BudsDashboard {
             }
             state.selected_device_id = Some(persisted_id);
             if let Some(url) = state.restore_cached_visual_for_selected() {
-                bridge.send(WorkerCommand::FetchDeviceImage { url });
+                bridge.send(0, WorkerCommand::FetchDeviceImage { url });
             }
         }
 
@@ -2378,7 +2319,6 @@ impl Component for BudsDashboard {
             start_minimized,
             in_background,
             pending_hotkey_cycles: 0,
-            bg_battery_peek: false,
             bg_idle_timer: None,
             bg_idle_gen: 0,
             last_noise_drag: None,
@@ -2386,10 +2326,9 @@ impl Component for BudsDashboard {
             last_notif_vol_drag: None,
             last_auto_connect_at: None,
             auto_connect_backoff_secs: 0,
-            auto_connect_retry_timer: None,
-            auto_connect_retry_gen: 0,
-            auto_connect_retry_attempts: 0,
             pending_os_connect_mac: None,
+            refresh_in_flight: 1,
+            pending_os_conn_updates: Vec::new(),
         }
     }
 
@@ -2513,7 +2452,6 @@ impl Component for BudsDashboard {
                     .spacing(4.0)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .margin(Thickness::new(28.0, 0.0, 28.0, 28.0))
-                    .children_transitions([ThemeTransition::Entrance])
                     .keyed_children(rows);
                 ScrollView::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -2532,10 +2470,18 @@ impl Component for BudsDashboard {
                 .into(),
         };
 
+        let body_key = if state.active_tab == ActiveTab::AppSettings {
+            tab_key.to_string()
+        } else {
+            format!(
+                "{tab_key}:{}",
+                state.selected_device_id.as_deref().unwrap_or("")
+            )
+        };
         let detail_body_host = Grid::new()
             .grid_row(1)
             .children_transitions([ThemeTransition::Content])
-            .keyed_children([keyed(tab_key, detail_body)]);
+            .keyed_children([keyed(body_key, detail_body)]);
 
         let detail_pane = Grid::new()
             .grid_column(1)
@@ -2601,7 +2547,10 @@ impl Component for BudsDashboard {
                 let trimmed = state.rename_draft.trim();
                 let byte_len = trimmed.len();
                 let too_long = byte_len > MAX_DEVICE_NAME_BYTES;
-                let can_save = !trimmed.is_empty() && !too_long && trimmed != state.device_name;
+                let can_save = !trimmed.is_empty()
+                    && !too_long
+                    && !trimmed.contains('\0')
+                    && trimmed != state.device_name;
                 let mut counter = TextBlock::new()
                     .text(format!("{byte_len}/{MAX_DEVICE_NAME_BYTES} bytes"))
                     .font_size(12.0)

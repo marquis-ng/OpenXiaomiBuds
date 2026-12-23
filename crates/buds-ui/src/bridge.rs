@@ -68,6 +68,9 @@ pub enum WorkerCommand {
     WriteConfig {
         config_id: u16,
         value: Vec<u8>,
+        /// Optional mutually-exclusive peer config to clear (`[0]`) before writing,
+        /// and restore (`[1]`) if the primary write fails.
+        clear_peer: Option<u16>,
     },
     SetVoiceDetection(VoiceDetectionMode),
     SetNotificationVolume(u8),
@@ -82,8 +85,16 @@ pub enum WorkerCommand {
         /// `Activate(scene)` activates a default `0x36` scene after enabling `0x1D`;
         /// `Clear` clears `0x36` (`[0x00]`) when turning Dimensional audio off.
         scene: SpatialSceneSync,
+        /// Clear `0x0024` (`VIRTUAL_SURROUND`) before enabling `0x001D`, restoring it if `0x001D` fails.
+        disable_virtual_surround: bool,
     },
-    SetVirtualSurround(bool),
+    SetVirtualSurround {
+        enabled: bool,
+        /// Previous `0x001D` spatial config to clear before enabling `0x0024`, and restore if `0x0024` fails.
+        restore_spatial: Option<SpatialConfig>,
+        /// Previous `0x0036` sound scene to restore alongside `restore_spatial` on failure or rejection.
+        restore_scene: Option<SoundScene>,
+    },
     SetSpatialAudioMode(SpatialAudioMode),
     SetScene(Option<SoundScene>),
     StartFitTest {
@@ -101,7 +112,7 @@ pub enum WorkerCommand {
 /// Handle to the dedicated background Tokio + `WinRT` MTA worker thread.
 #[derive(Debug)]
 pub struct BluetoothBridge {
-    cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+    cmd_tx: mpsc::UnboundedSender<(u64, WorkerCommand)>,
     latest_connect_gen: Arc<AtomicU64>,
     shutdown_done_rx: Option<std::sync::mpsc::Receiver<()>>,
     _worker: Option<std::thread::JoinHandle<()>>,
@@ -113,7 +124,7 @@ impl BluetoothBridge {
     where
         F: Fn(AppMessage) + Send + Sync + 'static,
     {
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(u64, WorkerCommand)>();
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let latest_connect_gen = Arc::new(AtomicU64::new(0));
         let worker_latest_gen = Arc::clone(&latest_connect_gen);
@@ -165,6 +176,7 @@ impl BluetoothBridge {
                                     on_conn_bg(AppMessage::OsDeviceConnectionChanged {
                                         device_id: evt.device_id,
                                         mac_address: evt.mac_address,
+                                        transport: evt.transport,
                                         connected: evt.connected,
                                     });
                                 }
@@ -194,7 +206,7 @@ impl BluetoothBridge {
         }
     }
 
-    pub fn send(&self, cmd: WorkerCommand) {
+    pub fn send(&self, generation: u64, cmd: WorkerCommand) {
         match &cmd {
             WorkerCommand::Connect { generation, .. }
             | WorkerCommand::Disconnect { generation } => {
@@ -203,7 +215,7 @@ impl BluetoothBridge {
             }
             _ => {}
         }
-        let _ = self.cmd_tx.send(cmd);
+        let _ = self.cmd_tx.send((generation, cmd));
     }
 }
 
@@ -212,7 +224,7 @@ impl Drop for BluetoothBridge {
         // Signal the worker to stop any active ringing and close Bluetooth handles quietly,
         // waiting briefly (bounded) so stop packets flush without risking a UI-thread hang.
         audio::shutdown_audio();
-        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        let _ = self.cmd_tx.send((0, WorkerCommand::Shutdown));
         if let Some(done_rx) = self.shutdown_done_rx.take() {
             let _ = done_rx.recv_timeout(Duration::from_millis(700));
         }
@@ -273,7 +285,7 @@ struct WorkerCtx {
 
 #[allow(clippy::too_many_lines)]
 async fn run_worker_loop<F>(
-    cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<(u64, WorkerCommand)>,
     latest_connect_gen: Arc<AtomicU64>,
     on_msg: std::sync::Arc<F>,
 ) where
@@ -354,9 +366,29 @@ async fn run_worker_loop<F>(
                     }
                 }
             }
-            Some(cmd) = cmd_rx.recv() => {
+            Some((cmd_gen, cmd)) = cmd_rx.recv() => {
+                let is_session_scoped = !matches!(
+                    cmd,
+                    WorkerCommand::SyncCatalog
+                        | WorkerCommand::FetchDeviceImage { .. }
+                        | WorkerCommand::RefreshDevices
+                        | WorkerCommand::Connect { .. }
+                        | WorkerCommand::Disconnect { .. }
+                        | WorkerCommand::Shutdown
+                );
+                if is_session_scoped && cmd_gen != ctx.generation {
+                    tracing::debug!(
+                        cmd_gen,
+                        current_gen = ctx.generation,
+                        "dropping stale worker command for superseded session"
+                    );
+                    continue;
+                }
                 match cmd {
                     WorkerCommand::Disconnect { generation } => {
+                        if generation < ctx.generation {
+                            continue;
+                        }
                         audio::stop_playback();
                         pending_noise.clear();
                         pending_eq_preview.clear();
@@ -500,14 +532,16 @@ async fn run_worker_loop<F>(
                     }
                     other => {
                         match &other {
-                            WorkerCommand::Connect { .. } => {
-                                audio::stop_playback();
+                            WorkerCommand::Connect { generation, .. } => {
                                 pending_noise.clear();
                                 pending_eq_preview.clear();
                                 pending_eq_save.clear();
                                 pending_notif_vol.clear();
-                                fit_audio_fallback.clear();
-                                fit_timeout.clear();
+                                if ctx.latest_connect_gen.load(Ordering::SeqCst) <= *generation {
+                                    audio::stop_playback();
+                                    fit_audio_fallback.clear();
+                                    fit_timeout.clear();
+                                }
                             }
                             WorkerCommand::SetNoiseMode(_) | WorkerCommand::SetCommuteMode(_) => {
                                 pending_noise.clear();
@@ -515,7 +549,7 @@ async fn run_worker_loop<F>(
                             WorkerCommand::SetEqPreset(_)
                             | WorkerCommand::ResetCustomEq
                             | WorkerCommand::SetSpatial { .. }
-                            | WorkerCommand::SetVirtualSurround(_)
+                            | WorkerCommand::SetVirtualSurround { .. }
                             | WorkerCommand::SetSpatialAudioMode(_) => {
                                 pending_eq_preview.clear();
                                 pending_eq_save.clear();
@@ -796,6 +830,10 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             }
             drain_session_events(generation, &mut ctx.evt_rx, on_msg);
             read_run_info_and_emit(&mut s, generation, on_msg).await;
+            if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
+                abort_stale_session(ctx, s).await;
+                return;
+            }
 
             // Sync host Unix clock (0x0028, DeviceConfigTime) on connect.
             if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH)
@@ -974,8 +1012,13 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
     let r#gen = ctx.generation;
     match cmd {
         WorkerCommand::RefreshDevices => {
-            let known_ids: Vec<String> = crate::cloud::load_device_cache().into_keys().collect();
-            match tokio::task::spawn_blocking(move || list_paired_devices(&known_ids)).await {
+            match tokio::task::spawn_blocking(|| {
+                let known_ids: Vec<String> =
+                    crate::cloud::load_device_cache().into_keys().collect();
+                list_paired_devices(&known_ids)
+            })
+            .await
+            {
                 Ok(Ok(list)) => on_msg(AppMessage::DevicesLoaded(list)),
                 Ok(Err(err)) => on_msg(AppMessage::RefreshDevicesFailed(err.to_string())),
                 Err(err) => on_msg(AppMessage::RefreshDevicesFailed(err.to_string())),
@@ -1033,14 +1076,29 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 read_run_info_and_emit(s, r#gen, on_msg).await;
             }
         }
-        WorkerCommand::WriteConfig { config_id, value } => {
+        WorkerCommand::WriteConfig {
+            config_id,
+            value,
+            clear_peer,
+        } => {
             if let Some(s) = ctx.session.as_mut() {
+                let peer_cleared = if let Some(peer_id) = clear_peer {
+                    s.write_verified_config(peer_id, vec![0]).await.is_ok()
+                } else {
+                    false
+                };
                 if let Err(err) = s.write_verified_config(config_id, value).await {
+                    if peer_cleared && let Some(peer_id) = clear_peer {
+                        let _ = s.write_verified_config(peer_id, vec![1]).await;
+                    }
                     let message = format_config_write_error(config_id, &err);
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
                         message,
                     });
+                }
+                if let Some(peer_id) = clear_peer {
+                    read_and_emit(s, r#gen, peer_id, on_msg).await;
                 }
                 read_and_emit(s, r#gen, config_id, on_msg).await;
             }
@@ -1080,7 +1138,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         | WorkerCommand::SaveCustomEq(_)
         | WorkerCommand::ResetCustomEq
         | WorkerCommand::SetSpatial { .. }
-        | WorkerCommand::SetVirtualSurround(_)
+        | WorkerCommand::SetVirtualSurround { .. }
         | WorkerCommand::SetSpatialAudioMode(_)
         | WorkerCommand::SetScene(_)
         | WorkerCommand::RenameDevice { .. } => {
@@ -1205,14 +1263,77 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
             read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
             read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
         }
-        WorkerCommand::SetSpatial { config, scene } => {
-            apply_spatial_config(s, generation, config, scene, on_msg).await;
+        WorkerCommand::SetSpatial {
+            config,
+            scene,
+            disable_virtual_surround,
+        } => {
+            apply_spatial_config(
+                s,
+                generation,
+                config,
+                scene,
+                disable_virtual_surround,
+                on_msg,
+            )
+            .await;
         }
-        WorkerCommand::SetVirtualSurround(enabled) => {
-            if let Err(err) = s
+        WorkerCommand::SetVirtualSurround {
+            enabled,
+            restore_spatial,
+            restore_scene,
+        } => {
+            let spatial_cleared = if enabled && let Some(prev_spatial) = restore_spatial {
+                let off = prev_spatial
+                    .with_spatial_enabled(false)
+                    .with_virtual_surround(false);
+                let ok = s
+                    .write_verified_config(config_id::SPATIAL_AUDIO, vec![off.raw])
+                    .await
+                    .is_ok();
+                if ok && s.is_config_verified(config_id::SCENE_RENDERING) {
+                    let _ = s
+                        .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(None))
+                        .await;
+                }
+                ok
+            } else {
+                false
+            };
+            let write_res = s
                 .write_verified_config(config_id::VIRTUAL_SURROUND, vec![u8::from(enabled)])
-                .await
+                .await;
+            let mut actual_vs: Option<bool> = None;
+            if let Ok(tlvs) = s.read_configs(&[config_id::VIRTUAL_SURROUND]).await {
+                for tlv in tlvs {
+                    if tlv.config_id == config_id::VIRTUAL_SURROUND && !tlv.value.is_empty() {
+                        actual_vs = Some(tlv.value[0] != 0);
+                    }
+                    on_msg(AppMessage::ConfigUpdated {
+                        generation,
+                        config_id: tlv.config_id,
+                        value: tlv.value,
+                    });
+                }
+            }
+            let vs_rejected = write_res.is_err() || (enabled && actual_vs == Some(false));
+            if spatial_cleared
+                && vs_rejected
+                && let Some(prev_spatial) = restore_spatial
             {
+                let _ = s
+                    .write_verified_config(config_id::SPATIAL_AUDIO, vec![prev_spatial.raw])
+                    .await;
+                if restore_scene.is_some() && s.is_config_verified(config_id::SCENE_RENDERING) {
+                    let _ = s
+                        .write_verified_config(
+                            config_id::SCENE_RENDERING,
+                            encode_scene_value(restore_scene),
+                        )
+                        .await;
+                }
+            }
+            if let Err(err) = write_res {
                 on_msg(AppMessage::ErrorOccurred {
                     generation,
                     message: format_write_error(
@@ -1221,8 +1342,23 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                         &err,
                     ),
                 });
+            } else if enabled && actual_vs == Some(false) {
+                on_msg(AppMessage::ErrorOccurred {
+                    generation,
+                    message: "Immersive sound couldn't be enabled (turn off LDAC or end any active call and try again).".to_string(),
+                });
             }
-            read_and_emit(s, generation, config_id::VIRTUAL_SURROUND, on_msg).await;
+            if restore_spatial.is_some() {
+                let read_id = if s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
+                    config_id::SPATIAL_AUDIO_CONFIG
+                } else {
+                    config_id::SPATIAL_AUDIO
+                };
+                read_and_emit(s, generation, read_id, on_msg).await;
+                if s.is_config_verified(config_id::SCENE_RENDERING) {
+                    read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
+                }
+            }
         }
         WorkerCommand::SetSpatialAudioMode(mode) => {
             if let Err(err) = s
@@ -1287,6 +1423,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
     generation: u64,
     cfg: SpatialConfig,
     desired_scene: SpatialSceneSync,
+    disable_virtual_surround: bool,
     on_msg: &F,
 ) {
     // Refresh 0x004A (BLUETOOTH_INFO) before enabling Dimensional audio to catch 96 kHz blocks.
@@ -1314,6 +1451,9 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
                 config_id::SPATIAL_AUDIO
             };
             read_and_emit(s, generation, read_id, on_msg).await;
+            if disable_virtual_surround {
+                read_and_emit(s, generation, config_id::VIRTUAL_SURROUND, on_msg).await;
+            }
             on_msg(AppMessage::ErrorOccurred {
                 generation,
                 message: "Dimensional audio isn't supported by this encoding format".to_string(),
@@ -1321,6 +1461,14 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             return;
         }
     }
+
+    let vs_cleared = if disable_virtual_surround {
+        s.write_verified_config(config_id::VIRTUAL_SURROUND, vec![0])
+            .await
+            .is_ok()
+    } else {
+        false
+    };
 
     let write_res = s
         .write_verified_config(config_id::SPATIAL_AUDIO, vec![cfg.raw])
@@ -1353,6 +1501,17 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
         if actual_spatial.is_some() {
             break;
         }
+    }
+
+    let spatial_rejected = write_res.is_err()
+        || (cfg.spatial_enabled() && actual_spatial.is_some_and(|a| !a.spatial_enabled()));
+    if vs_cleared && spatial_rejected {
+        let _ = s
+            .write_verified_config(config_id::VIRTUAL_SURROUND, vec![1])
+            .await;
+    }
+    if disable_virtual_surround {
+        read_and_emit(s, generation, config_id::VIRTUAL_SURROUND, on_msg).await;
     }
 
     // Keep 0x0036 (Scene rendering) in sync with Spatial audio: on multi-scene buds like

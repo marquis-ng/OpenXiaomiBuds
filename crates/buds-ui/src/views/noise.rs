@@ -107,7 +107,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             let manual_enabled = !state.smart_denoise && !state.auto_noise;
             let depth_key = match &anc_depth {
                 AncDepthControl::Slider(_) => {
-                    format!("anc-depth-slider-{}", state.toggle_revert_gen)
+                    format!("anc-depth-slider-{}", state.slider_revert_gen)
                 }
                 AncDepthControl::Discrete(_) => "anc-depth-discrete".to_string(),
             };

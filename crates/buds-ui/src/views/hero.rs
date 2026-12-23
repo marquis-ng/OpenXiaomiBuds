@@ -227,7 +227,7 @@ fn render_devices_flyout(state: &AppState, ctx: &mut ViewContext<BudsDashboard>)
         items.push(keyed(
             "flyout-empty",
             TextBlock::new()
-                .text("No paired earbuds")
+                .text("No paired earphones")
                 .font_size(13.0)
                 .opacity(0.55)
                 .margin(Thickness::xy(10.0, 6.0)),

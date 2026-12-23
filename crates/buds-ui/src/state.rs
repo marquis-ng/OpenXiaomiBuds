@@ -168,7 +168,6 @@ pub struct AppState {
 
     // Telemetry
     pub battery: BatterySnapshot,
-    pub battery_from_advert_only: bool,
     pub wear_status: Option<WearStatus>,
     pub bluetooth_96k_blocked: bool,
 
@@ -223,6 +222,7 @@ pub struct AppState {
     pub is_light_theme: bool,
     /// Monotonic counter bumped whenever a guarded `ToggleSwitch` is rejected so `WinUI` 3 snaps back.
     pub toggle_revert_gen: u64,
+    pub slider_revert_gen: u64,
     pub initial_focus_sink_active: bool,
 }
 
@@ -258,7 +258,6 @@ impl Default for AppState {
             ble_address: None,
             serial_number: None,
             battery: BatterySnapshot::default(),
-            battery_from_advert_only: false,
             wear_status: None,
             bluetooth_96k_blocked: false,
             verified_configs: HashSet::new(),
@@ -302,6 +301,7 @@ impl Default for AppState {
             pending_dialog: None,
             is_light_theme: crate::bridge::detect_is_light_theme(),
             toggle_revert_gen: 0,
+            slider_revert_gen: 0,
             initial_focus_sink_active: true,
         }
     }
@@ -449,7 +449,7 @@ impl AppState {
                 })
                 .cloned()
         });
-        if found.is_some() {
+        if self.cloud_catalog.is_some() {
             self.cloud_device = found;
         }
 
@@ -475,7 +475,11 @@ impl AppState {
             return None;
         }
 
-        if self.device_image_url.is_none() && (self.color_type.is_none() || self.catalog_sync_done)
+        if self.cloud_catalog.is_some() && self.cloud_device.is_none() && self.catalog_sync_done {
+            self.device_image_url = None;
+            self.device_image = DeviceImageState::Unavailable;
+        } else if self.device_image_url.is_none()
+            && (self.color_type.is_none() || self.catalog_sync_done)
         {
             self.device_image = DeviceImageState::Unavailable;
         }
@@ -493,6 +497,7 @@ impl AppState {
         if self.color_type.is_none()
             && self.vid_pid.is_none()
             && self.firmware_left.is_none()
+            && self.firmware_right.is_none()
             && self.serial_number.is_none()
             && resolved_url.is_none()
             && self.device_image_url.is_none()
@@ -534,7 +539,7 @@ impl AppState {
             .unwrap_or(true)
     }
 
-    /// Returns `true` when Bluetooth device rename (`SET 0x0008`, write-only) is available.
+    /// Returns `true` when Bluetooth device rename (`0x0008`, `SET`-only on most firmware) is available.
     pub fn supports_rename(&self) -> bool {
         if !self.is_connected() {
             return false;
@@ -758,7 +763,6 @@ pub enum AppMessage {
     HotkeyCycleNoise,
     HotkeyRegistrationFailed,
     BackgroundIdleDisconnect(u64),
-    RetryAutoConnect(u64),
 
     // User controls
     SetNoiseMode(NoiseMode),
@@ -836,6 +840,7 @@ pub enum AppMessage {
     OsDeviceConnectionChanged {
         device_id: String,
         mac_address: Option<u64>,
+        transport: TransportKind,
         connected: bool,
     },
     PassiveAdvertSeen {
