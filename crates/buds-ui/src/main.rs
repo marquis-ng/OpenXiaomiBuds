@@ -43,10 +43,10 @@ impl Drop for SingleInstanceGuard {
 
 #[cfg(windows)]
 fn focus_existing_window() {
-    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowTextW, IsIconic, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, ShowWindow,
+        EnumWindows, GetClassNameW, GetWindowTextW, IsIconic, PostMessageW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindowAsync,
     };
     use windows_core::BOOL;
 
@@ -93,12 +93,19 @@ fn focus_existing_window() {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut found as isize));
         if !found.is_invalid() {
             tray::uncloak_window(found);
-            if IsIconic(found).as_bool() {
-                let _ = ShowWindow(found, SW_RESTORE);
+            let activate_msg = tray::activate_message_id();
+            if activate_msg != 0
+                && PostMessageW(Some(found), activate_msg, WPARAM(0), LPARAM(0)).is_ok()
+            {
+                let _ = SetForegroundWindow(found);
             } else {
-                let _ = ShowWindow(found, SW_SHOW);
+                if IsIconic(found).as_bool() {
+                    let _ = ShowWindowAsync(found, SW_RESTORE);
+                } else {
+                    let _ = ShowWindowAsync(found, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(found);
             }
-            let _ = SetForegroundWindow(found);
         }
     }
 }

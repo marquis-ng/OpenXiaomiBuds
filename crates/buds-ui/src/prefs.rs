@@ -178,9 +178,11 @@ const RUN_VALUE_NAME: windows_core::PCWSTR = windows_core::w!("OpenXiaomiBuds");
 
 /// Checks whether the current user's Windows startup `Run` key contains `OpenXiaomiBuds`.
 pub fn is_start_with_windows_registered() -> bool {
+    const MAX_RUN_VALUE_BYTES: u32 = 64 * 1024;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
     };
 
     let mut key = HKEY::default();
@@ -198,13 +200,61 @@ pub fn is_start_with_windows_registered() -> bool {
         return false;
     }
 
-    // SAFETY: `key` is an open registry key handle; querying existence with null data pointer.
-    let query_err = unsafe { RegQueryValueExW(key, RUN_VALUE_NAME, None, None, None, None) };
+    let mut value_type = REG_VALUE_TYPE(0);
+    let mut byte_len = 0u32;
+    // SAFETY: `key` is an open registry key handle; querying type and required buffer size first.
+    let size_err = unsafe {
+        RegQueryValueExW(
+            key,
+            RUN_VALUE_NAME,
+            None,
+            Some(&raw mut value_type),
+            None,
+            Some(&raw mut byte_len),
+        )
+    };
+    let matches_exe = if size_err == ERROR_SUCCESS
+        && value_type == REG_SZ
+        && (2..=MAX_RUN_VALUE_BYTES).contains(&byte_len)
+        && byte_len.is_multiple_of(2)
+    {
+        let mut buf = vec![0u16; byte_len as usize / 2];
+        let mut actual_len = byte_len;
+        let mut read_type = REG_VALUE_TYPE(0);
+        // SAFETY: `buf` is valid for `actual_len` bytes.
+        let read_err = unsafe {
+            RegQueryValueExW(
+                key,
+                RUN_VALUE_NAME,
+                None,
+                Some(&raw mut read_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&raw mut actual_len),
+            )
+        };
+        if read_err == ERROR_SUCCESS
+            && read_type == REG_SZ
+            && actual_len >= 2
+            && actual_len.is_multiple_of(2)
+        {
+            let units = (actual_len as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            let value = String::from_utf16_lossy(&buf[..end]);
+            let expected = std::env::current_exe()
+                .ok()
+                .map(|exe| format!("\"{}\" --minimized", exe.display()));
+            expected.is_some_and(|exp| value.eq_ignore_ascii_case(&exp))
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     // SAFETY: `key` was opened by `RegOpenKeyExW` and is closed once here.
     unsafe {
         let _ = RegCloseKey(key);
     }
-    query_err == ERROR_SUCCESS
+    matches_exe
 }
 
 /// Adds or removes `OpenXiaomiBuds` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

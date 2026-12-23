@@ -106,10 +106,10 @@ impl LowBatteryTracker {
         let mut newly_low: Vec<(&'static str, &'static str, u8)> = Vec::new();
 
         if let Some(pct) = check_slot(battery.left, &mut next.left_tier) {
-            newly_low.push(("Left earbud", "Left", pct));
+            newly_low.push(("Left earphone", "Left", pct));
         }
         if let Some(pct) = check_slot(battery.right, &mut next.right_tier) {
-            newly_low.push(("Right earbud", "Right", pct));
+            newly_low.push(("Right earphone", "Right", pct));
         }
         if let Some(pct) = check_slot(battery.case, &mut next.case_tier) {
             newly_low.push(("Charging case", "Case", pct));
@@ -138,6 +138,16 @@ impl LowBatteryTracker {
             }
             Err(err) => {
                 tracing::debug!(%err, "low-battery toast notification failed");
+                // Still commit any unrelated slot tier resets (e.g., charging/recharged).
+                if next.left_tier < entry.left_tier {
+                    entry.left_tier = next.left_tier;
+                }
+                if next.right_tier < entry.right_tier {
+                    entry.right_tier = next.right_tier;
+                }
+                if next.case_tier < entry.case_tier {
+                    entry.case_tier = next.case_tier;
+                }
             }
         }
     }
@@ -168,7 +178,7 @@ fn format_low_battery_body(items: &[(&'static str, &'static str, u8)]) -> String
     match items {
         [(full, _, pct)] => {
             if *pct <= CRITICAL_BATTERY_PERCENT {
-                format!("{full} critically low ({pct}%)")
+                format!("{full} is critically low ({pct}%)")
             } else {
                 format!("{full} is low ({pct}%)")
             }
@@ -252,9 +262,9 @@ fn ensure_aumid_registered(icon_path: Option<&str>) {
     // and `IconUri` can be populated later if the first call passed `None`.
     static REGISTERED: Mutex<(bool, bool)> = Mutex::new((false, false));
 
-    let Ok(mut state) = REGISTERED.lock() else {
-        return;
-    };
+    let mut state = REGISTERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.0 && (icon_path.is_none() || state.1) {
         return;
     }
