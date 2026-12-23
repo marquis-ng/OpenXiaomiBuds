@@ -181,6 +181,8 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                         ble_address,
                         edr_address: None,
                         container_id: valid_container.as_ref().map(GUID::to_u128),
+                        ble_connected: is_connected,
+                        edr_connected: false,
                         is_connected,
                     },
                     valid_container,
@@ -236,11 +238,13 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                 let valid_container = container_id.filter(|g| *g != GUID::zeroed());
                 let matched = entries.iter_mut().find(|(d, cid)| {
                     (valid_container.is_some() && *cid == valid_container)
-                        || (edr_address.is_some() && d.ble_address == edr_address)
+                        || (edr_address.is_some()
+                            && (d.ble_address == edr_address || d.edr_address == edr_address))
                 });
                 if let Some((existing, cid)) = matched {
                     existing.edr_address = edr_address.or(existing.edr_address);
-                    existing.is_connected |= is_connected;
+                    existing.edr_connected |= is_connected;
+                    existing.is_connected = existing.ble_connected || existing.edr_connected;
                     if existing.name.trim().is_empty() && !name.trim().is_empty() {
                         existing.name = name;
                     }
@@ -259,9 +263,11 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                             ble_address: None,
                             edr_address,
                             container_id: valid_container.as_ref().map(GUID::to_u128),
+                            ble_connected: false,
+                            edr_connected: is_connected,
                             is_connected,
                         },
-                        None,
+                        valid_container,
                     ));
                 }
             }
@@ -573,7 +579,12 @@ mod win_impl {
 
             let (write_char, notify_char) =
                 find_pair(&service, UUID_GATT_WRITE_PRIMARY, UUID_GATT_NOTIFY_PRIMARY)
-                    .or_else(|_| find_pair(&service, UUID_GATT_WRITE_ALT, UUID_GATT_NOTIFY_ALT))
+                    .or_else(|err| match err {
+                        TransportError::ControlServiceNotFound(_) => {
+                            find_pair(&service, UUID_GATT_WRITE_ALT, UUID_GATT_NOTIFY_ALT)
+                        }
+                        other => Err(other),
+                    })
                     .inspect_err(|_| {
                         let _ = service.Close();
                         cleanup_dev_and_session();
@@ -632,6 +643,13 @@ mod win_impl {
                 return Err(TransportError::GattStatus(status_name(cccd_status)));
             }
 
+            if !tx_slot.lock().is_ok_and(|g| g.is_some()) {
+                let _ = notify_char.RemoveValueChanged(notify_token);
+                let _ = service.Close();
+                cleanup_dev_and_session();
+                return Err(TransportError::Closed);
+            }
+
             let write_option = write_char.CharacteristicProperties().ok().map_or(
                 GattWriteOption::WriteWithResponse,
                 |props| {
@@ -675,10 +693,13 @@ mod win_impl {
                 .saturating_sub(3)
                 .max(20);
             for chunk in data.chunks(chunk_limit) {
+                if self.is_closed() {
+                    return Err(TransportError::Closed);
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(TransportError::Timeout(
-                        u64::try_from(timeout.as_millis()).unwrap_or(2_000),
+                        u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     ));
                 }
                 let writer =

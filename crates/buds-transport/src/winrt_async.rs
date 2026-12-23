@@ -32,7 +32,7 @@ pub(crate) fn await_action_with_timeout(
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let _ = op.Cancel();
             return Err(TransportError::Timeout(
-                u64::try_from(timeout.as_millis()).unwrap_or(8_000),
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             ));
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -69,7 +69,7 @@ pub(crate) fn await_op_with_timeout<T: RuntimeType>(
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let _ = op.Cancel();
             return Err(TransportError::Timeout(
-                u64::try_from(timeout.as_millis()).unwrap_or(8_000),
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             ));
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

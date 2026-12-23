@@ -16,7 +16,7 @@ enum AdvCtrl {
     WatcherStopped,
 }
 
-/// Handle that stops the passive `0xFD2D` watcher when dropped.
+/// Handle that stops the passive Fast Connect (`0xFD2D`/`0xFF`) watcher when dropped.
 #[derive(Debug)]
 pub struct PassiveAdvertWatcher {
     #[cfg(windows)]
@@ -42,7 +42,7 @@ impl Drop for PassiveAdvertWatcher {
 }
 
 impl PassiveAdvertWatcher {
-    /// Starts passive BLE scanning for `0xFD2D` service data advertisements.
+    /// Starts passive BLE scanning for Xiaomi Fast Connect (`0xFD2D` and `0xFF`) advertisements.
     #[cfg(not(windows))]
     pub fn start(_tx: mpsc::UnboundedSender<AdvertEvent>) -> Result<Self, TransportError> {
         Err(TransportError::UnsupportedPlatform)
@@ -100,52 +100,66 @@ impl PassiveAdvertWatcher {
                         let ble_address = args.BluetoothAddress()?;
                         let rssi_dbm = args.RawSignalStrengthInDBm()?;
                         let adv = args.Advertisement()?;
-                        let sections = adv.GetSectionsByType(0x16)?;
-
-                        for section in sections {
-                            let buffer = section.Data()?;
-                            let reader = DataReader::FromBuffer(&buffer)?;
-                            let len = reader.UnconsumedBufferLength()? as usize;
-                            if len < 18 {
-                                continue;
-                            }
-                            let mut bytes = vec![0u8; len];
-                            reader.ReadBytes(&mut bytes)?;
-                            if bytes[0] == 0x2D
-                                && bytes[1] == 0xFD
-                                && let Ok(parsed) = FastConnectAdvert::parse(&bytes)
-                            {
-                                let _ = tx.send(AdvertEvent {
-                                    ble_address,
-                                    rssi_dbm,
-                                    advert: parsed,
-                                });
+                        if let Ok(sections) = adv.GetSectionsByType(0x16) {
+                            for section in sections {
+                                let Ok(buffer) = section.Data() else { continue };
+                                let Ok(reader) = DataReader::FromBuffer(&buffer) else {
+                                    continue;
+                                };
+                                let Ok(len) = reader.UnconsumedBufferLength() else {
+                                    continue;
+                                };
+                                let len = len as usize;
+                                if len < 18 {
+                                    continue;
+                                }
+                                let mut bytes = vec![0u8; len];
+                                if reader.ReadBytes(&mut bytes).is_err() {
+                                    continue;
+                                }
+                                if bytes[0] == 0x2D
+                                    && bytes[1] == 0xFD
+                                    && let Ok(parsed) = FastConnectAdvert::parse(&bytes)
+                                {
+                                    let _ = tx.send(AdvertEvent {
+                                        ble_address,
+                                        rssi_dbm,
+                                        advert: parsed,
+                                    });
+                                }
                             }
                         }
 
-                        let mfg_sections = adv.GetSectionsByType(0xFF)?;
-
-                        for section in mfg_sections {
-                            let buffer = section.Data()?;
-                            let reader = DataReader::FromBuffer(&buffer)?;
-                            let len = reader.UnconsumedBufferLength()? as usize;
-                            if len < 26 {
-                                continue;
-                            }
-                            let mut bytes = vec![0u8; len];
-                            reader.ReadBytes(&mut bytes)?;
-                            if bytes[0] == 0xFF
-                                && bytes[1] == 0xFF
-                                && bytes[2] == 0x16
-                                && bytes[3] == 0x01
-                                && let Ok(parsed) =
-                                    FastConnectAdvert::parse_manufacturer_data(&bytes)
-                            {
-                                let _ = tx.send(AdvertEvent {
-                                    ble_address,
-                                    rssi_dbm,
-                                    advert: parsed,
-                                });
+                        if let Ok(mfg_sections) = adv.GetSectionsByType(0xFF) {
+                            for section in mfg_sections {
+                                let Ok(buffer) = section.Data() else { continue };
+                                let Ok(reader) = DataReader::FromBuffer(&buffer) else {
+                                    continue;
+                                };
+                                let Ok(len) = reader.UnconsumedBufferLength() else {
+                                    continue;
+                                };
+                                let len = len as usize;
+                                if len < 26 {
+                                    continue;
+                                }
+                                let mut bytes = vec![0u8; len];
+                                if reader.ReadBytes(&mut bytes).is_err() {
+                                    continue;
+                                }
+                                if bytes[0] == 0xFF
+                                    && bytes[1] == 0xFF
+                                    && matches!(bytes[2], 0x16 | 0x17)
+                                    && bytes[3] == 0x01
+                                    && let Ok(parsed) =
+                                        FastConnectAdvert::parse_manufacturer_data(&bytes)
+                                {
+                                    let _ = tx.send(AdvertEvent {
+                                        ble_address,
+                                        rssi_dbm,
+                                        advert: parsed,
+                                    });
+                                }
                             }
                         }
                         Ok(())

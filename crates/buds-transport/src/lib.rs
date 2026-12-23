@@ -37,8 +37,23 @@ pub struct PairedDevice {
     pub edr_address: Option<u64>,
     /// Windows `System.Devices.Aep.ContainerId` GUID (as big-endian `u128`) for matching audio endpoints.
     pub container_id: Option<u128>,
-    /// Whether Windows currently reports the BLE or Classic endpoint as connected.
+    /// Whether Windows currently reports the BLE endpoint as connected.
+    pub ble_connected: bool,
+    /// Whether Windows currently reports the Classic BR/EDR endpoint as connected.
+    pub edr_connected: bool,
+    /// Whether Windows currently reports either the BLE or Classic endpoint as connected.
     pub is_connected: bool,
+}
+
+impl PairedDevice {
+    /// Updates the OS connection state for a single Bluetooth transport and recomputes `is_connected`.
+    pub fn set_endpoint_connected(&mut self, transport: TransportKind, connected: bool) {
+        match transport {
+            TransportKind::BleGatt => self.ble_connected = connected,
+            TransportKind::SppRfcomm => self.edr_connected = connected,
+        }
+        self.is_connected = self.ble_connected || self.edr_connected;
+    }
 }
 
 /// Cached Windows `AssociationEndpoint` metadata used to strictly filter out non-earbud
@@ -156,7 +171,7 @@ pub fn is_xiaomi_earbud_candidate(meta: &DeviceFilterMeta) -> bool {
     false
 }
 
-/// Passive `0xFD2D` advertisement event.
+/// Passive Xiaomi Fast Connect (`0xFD2D` or `0xFF`) advertisement event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdvertEvent {
     pub ble_address: u64,

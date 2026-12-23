@@ -2,7 +2,7 @@
 //!
 //! Uses `BluetoothDevice::GetRfcommServicesWithCacheModeAsync(Uncached)` to inspect the device's
 //! actual SDP RFCOMM service records, selects the first matching UUID in the spec fallback order
-//! (`0xFD2D` -> Xiaomi SPP -> standard SPP), and opens a secure `StreamSocket` without raw Winsock2
+//! (`0xFD2D` -> Xiaomi SPP -> standard SPP), and opens an encrypted `StreamSocket` without raw Winsock2
 //! port-binding conflicts (`WSAEADDRINUSE 10048`).
 
 use std::time::Duration;
@@ -125,6 +125,7 @@ mod win_impl {
         writer: DataWriter,
         stop: Arc<AtomicBool>,
         cancel_signal: Arc<(Mutex<bool>, Condvar)>,
+        reader_exited: Arc<(Mutex<bool>, Condvar)>,
         reader_thread: Option<JoinHandle<()>>,
         poisoned: Arc<AtomicBool>,
         closed: bool,
@@ -248,7 +249,7 @@ mod win_impl {
                     last_err = Some("RFCOMM connect timed out".to_string());
                     break;
                 }
-                // Use secure/authenticated RFCOMM.
+                // Use encrypted RFCOMM (AllowNullAuthentication for broad Xiaomi firmware compatibility).
                 let res = sock
                     .ConnectWithProtectionLevelAsync(
                         &host,
@@ -325,10 +326,24 @@ mod win_impl {
             let reader_poisoned = Arc::clone(&poisoned);
             let cancel_signal = Arc::new((Mutex::new(false), Condvar::new()));
             let reader_signal = Arc::clone(&cancel_signal);
+            let reader_exited = Arc::new((Mutex::new(false), Condvar::new()));
+            let reader_exited_cb = Arc::clone(&reader_exited);
             let reader_on_err = reader.clone();
             let reader_thread = std::thread::Builder::new()
                 .name("buds-winrt-spp-reader".into())
                 .spawn(move || {
+                    struct ExitSignal(Arc<(Mutex<bool>, Condvar)>);
+                    impl Drop for ExitSignal {
+                        fn drop(&mut self) {
+                            let (lock, cvar) = &*self.0;
+                            let mut exited = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *exited = true;
+                            cvar.notify_all();
+                        }
+                    }
+                    let _exit_signal = ExitSignal(reader_exited_cb);
                     let _ = windows_core::init_mta();
                     while !reader_stop.load(Ordering::SeqCst) {
                         let Ok(load_op) = reader.LoadAsync(1024) else {
@@ -349,6 +364,9 @@ mod win_impl {
                             Ok(())
                         });
                         if op.SetCompleted(&handler).is_err() {
+                            if let Ok(info) = op.cast::<IAsyncInfo>() {
+                                let _ = info.Cancel();
+                            }
                             break;
                         }
                         {
@@ -399,6 +417,7 @@ mod win_impl {
                     writer,
                     stop,
                     cancel_signal,
+                    reader_exited,
                     reader_thread: Some(reader_thread),
                     poisoned,
                     closed: false,
@@ -460,7 +479,26 @@ mod win_impl {
             let _ = self.writer.Close();
             let _ = self.socket.Close();
             if let Some(handle) = self.reader_thread.take() {
-                let _ = handle.join();
+                let (lock, cvar) = &*self.reader_exited;
+                let exited = if let Ok(mut guard) = lock.lock() {
+                    let deadline = Instant::now() + Duration::from_millis(1_500);
+                    while !*guard {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match cvar.wait_timeout(guard, rem) {
+                            Ok((g, _)) => guard = g,
+                            Err(e) => guard = e.into_inner().0,
+                        }
+                    }
+                    *guard
+                } else {
+                    false
+                };
+                if exited {
+                    let _ = handle.join();
+                }
             }
             let _ = self.service.Close();
             let _ = self.device.Close();

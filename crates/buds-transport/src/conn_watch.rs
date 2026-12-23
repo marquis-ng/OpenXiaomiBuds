@@ -9,13 +9,14 @@
 
 use tokio::sync::mpsc;
 
-use crate::TransportError;
+use crate::{TransportError, TransportKind};
 
 /// Event emitted when Windows reports a paired Bluetooth endpoint changing OS connection state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsConnectionEvent {
     pub device_id: String,
     pub mac_address: Option<u64>,
+    pub transport: TransportKind,
     pub connected: bool,
 }
 
@@ -33,7 +34,7 @@ impl std::fmt::Debug for ConnectionWatcher {
 
 impl ConnectionWatcher {
     /// Starts watching paired Classic Bluetooth and BLE endpoints for OS `IsConnected`
-    /// `false -> true` transitions.
+    /// connect and disconnect transitions.
     #[cfg(not(windows))]
     pub fn start() -> Result<(Self, mpsc::UnboundedReceiver<OsConnectionEvent>), TransportError> {
         Err(TransportError::UnsupportedPlatform)
@@ -64,11 +65,13 @@ mod win_impl {
     use windows_core::{HSTRING, IInspectable, Interface, Ref};
 
     use super::OsConnectionEvent;
+    use crate::TransportKind;
     use crate::{TransportError, parse_mac_from_device_id};
 
     const PROP_IS_CONNECTED: &str = "System.Devices.Aep.IsConnected";
     const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(2);
     const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(30);
+    const HEALTHY_UPTIME: Duration = Duration::from_secs(5);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum WatcherSlot {
@@ -162,6 +165,8 @@ mod win_impl {
 
                     let mut classic_backoff = INITIAL_RESTART_BACKOFF;
                     let mut ble_backoff = INITIAL_RESTART_BACKOFF;
+                    let mut classic_started_at = classic.is_some().then(std::time::Instant::now);
+                    let mut ble_started_at = ble.is_some().then(std::time::Instant::now);
                     let mut classic_retry_at = classic
                         .is_none()
                         .then(|| std::time::Instant::now() + classic_backoff);
@@ -202,6 +207,15 @@ mod win_impl {
                                     "Classic Bluetooth DeviceWatcher stopped; scheduling restart"
                                 );
                                 classic = None;
+                                if classic_started_at
+                                    .take()
+                                    .is_some_and(|t| t.elapsed() >= HEALTHY_UPTIME)
+                                {
+                                    classic_backoff = INITIAL_RESTART_BACKOFF;
+                                } else {
+                                    classic_backoff =
+                                        (classic_backoff * 2).min(MAX_RESTART_BACKOFF);
+                                }
                                 classic_retry_at = Some(std::time::Instant::now() + classic_backoff);
                             }
                             Some(CtrlMsg::Stopped(WatcherSlot::Ble, id)) => {
@@ -212,6 +226,14 @@ mod win_impl {
                                     "BLE DeviceWatcher stopped; scheduling restart"
                                 );
                                 ble = None;
+                                if ble_started_at
+                                    .take()
+                                    .is_some_and(|t| t.elapsed() >= HEALTHY_UPTIME)
+                                {
+                                    ble_backoff = INITIAL_RESTART_BACKOFF;
+                                } else {
+                                    ble_backoff = (ble_backoff * 2).min(MAX_RESTART_BACKOFF);
+                                }
                                 ble_retry_at = Some(std::time::Instant::now() + ble_backoff);
                             }
                             None => {
@@ -226,8 +248,8 @@ mod win_impl {
                                     ) {
                                         Ok(w) => {
                                             classic = Some(w);
+                                            classic_started_at = Some(std::time::Instant::now());
                                             classic_retry_at = None;
-                                            classic_backoff = INITIAL_RESTART_BACKOFF;
                                             tracing::info!(
                                                 "Classic Bluetooth DeviceWatcher restarted"
                                             );
@@ -254,8 +276,8 @@ mod win_impl {
                                     ) {
                                         Ok(w) => {
                                             ble = Some(w);
+                                            ble_started_at = Some(std::time::Instant::now());
                                             ble_retry_at = None;
-                                            ble_backoff = INITIAL_RESTART_BACKOFF;
                                             tracing::info!("BLE DeviceWatcher restarted");
                                         }
                                         Err(err) => {
@@ -339,6 +361,10 @@ mod win_impl {
         ctrl_tx: &std_mpsc::Sender<CtrlMsg>,
         emit_initial_connected: bool,
     ) -> Result<WatchedDevice, TransportError> {
+        let transport = match slot {
+            WatcherSlot::Ble => TransportKind::BleGatt,
+            WatcherSlot::Classic => TransportKind::SppRfcomm,
+        };
         let props: IIterable<HSTRING> = vec![HSTRING::from(PROP_IS_CONNECTED)].into();
         let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
             selector,
@@ -377,6 +403,7 @@ mod win_impl {
                             let _ = tx.send(OsConnectionEvent {
                                 device_id: id,
                                 mac_address,
+                                transport,
                                 connected: true,
                             });
                         }
@@ -384,7 +411,11 @@ mod win_impl {
                     Ok(())
                 },
             );
-            watcher.Added(&handler).ok()
+            Some(
+                watcher
+                    .Added(&handler)
+                    .map_err(|e| TransportError::Platform(e.to_string()))?,
+            )
         };
 
         // Updated: fire on a real false -> true transition (even before EnumerationCompleted)
@@ -417,6 +448,7 @@ mod win_impl {
                             let _ = tx.send(OsConnectionEvent {
                                 device_id: id,
                                 mac_address,
+                                transport,
                                 connected: is_conn,
                             });
                         }
@@ -424,11 +456,29 @@ mod win_impl {
                     Ok(())
                 },
             );
-            watcher.Updated(&handler).ok()
+            match watcher.Updated(&handler) {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    if let Some(tok) = added_token {
+                        let _ = watcher.RemoveAdded(tok);
+                    }
+                    return Err(TransportError::Platform(e.to_string()));
+                }
+            }
+        };
+
+        let mut entry = WatchedDevice {
+            id,
+            watcher,
+            added_token,
+            updated_token,
+            removed_token: None,
+            enum_token: None,
+            stopped_token: None,
         };
 
         // Removed: forget cached state and notify disconnect if previously connected.
-        let removed_token = {
+        {
             let state = Arc::clone(&state);
             let tx = tx.clone();
             let handler = TypedEventHandler::new(
@@ -444,17 +494,20 @@ mod win_impl {
                         let _ = tx.send(OsConnectionEvent {
                             device_id: id,
                             mac_address,
+                            transport,
                             connected: false,
                         });
                     }
                     Ok(())
                 },
             );
-            watcher.Removed(&handler).ok()
-        };
+            entry.removed_token = Some(entry.watcher.Removed(&handler).map_err(|e| {
+                TransportError::Platform(format!("DeviceWatcher::Removed failed: {e}"))
+            })?);
+        }
 
         // EnumerationCompleted: start emitting live connect transitions.
-        let enum_token = {
+        {
             let state = Arc::clone(&state);
             let handler = TypedEventHandler::new(
                 move |_w: Ref<'_, DeviceWatcher>, _args: Ref<'_, IInspectable>| {
@@ -464,12 +517,14 @@ mod win_impl {
                     Ok(())
                 },
             );
-            watcher.EnumerationCompleted(&handler).ok()
-        };
+            entry.enum_token = Some(entry.watcher.EnumerationCompleted(&handler).map_err(|e| {
+                TransportError::Platform(format!("DeviceWatcher::EnumerationCompleted failed: {e}"))
+            })?);
+        }
 
         // Stopped: signal the control loop to tear down and restart with backoff after
         // sleep/wake, Airplane Mode, or Bluetooth radio toggles.
-        let stopped_token = {
+        {
             let ctrl_tx = ctrl_tx.clone();
             let handler = TypedEventHandler::new(
                 move |_w: Ref<'_, DeviceWatcher>, _args: Ref<'_, IInspectable>| {
@@ -477,18 +532,10 @@ mod win_impl {
                     Ok(())
                 },
             );
-            watcher.Stopped(&handler).ok()
-        };
-
-        let entry = WatchedDevice {
-            id,
-            watcher,
-            added_token,
-            updated_token,
-            removed_token,
-            enum_token,
-            stopped_token,
-        };
+            entry.stopped_token = Some(entry.watcher.Stopped(&handler).map_err(|e| {
+                TransportError::Platform(format!("DeviceWatcher::Stopped failed: {e}"))
+            })?);
+        }
 
         entry
             .watcher

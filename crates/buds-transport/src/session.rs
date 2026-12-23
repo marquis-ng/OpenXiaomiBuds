@@ -7,10 +7,10 @@
 //!
 //! Enforces every protocol safety invariant:
 //! - Mutual authentication completes before any RCSP frame is sent.
-//! - At most one in-flight command at a time, matched by `(opcode, sequence)` with a 2 s timeout.
+//! - At most one in-flight command at a time, matched by `(opcode, sequence)` (2 s default timeout, 500 ms floor, up to 3 resends; 12 s for `0x51` auth).
 //! - Read-before-write guard: refuses any `SET_DEVICE_CONFIG` (`0xF2`) unless that config ID
 //!   (or its canonical read ID, e.g. `0x001E` for `0x001D`) was successfully read via `0xF3`.
-//! - Automatically stops active Find Device ringing (`0x09`) during clean teardown.
+//! - Automatically stops active Find Device ringing (config `0x0009`) during clean teardown.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -192,6 +192,7 @@ impl BudsSession {
         Self::finish_ble_handshake(link, rx, events_tx).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn finish_ble_handshake(
         link: BleGattLink,
         mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -289,7 +290,9 @@ impl BudsSession {
             events_tx,
         };
         for frame in initial_frames {
-            if let Err(err) = session.handle_unsolicited(&frame) {
+            if frame.is_command()
+                && let Err(err) = session.handle_unsolicited(&frame)
+            {
                 session.close_quiet().await;
                 return Err(err);
             }
@@ -319,7 +322,10 @@ impl BudsSession {
         let connect_fut = tokio::task::spawn_blocking(move || {
             SppSessionLink::connect(edr_addr, SPP_CONNECT_TIMEOUT)
         });
-        let (mut link, mut rx) = tokio::time::timeout(SPP_CONNECT_TIMEOUT, connect_fut)
+        // Give the outer timeout a small margin over the inner deadline so `SppSessionLink::connect`
+        // always closes its WinRT handles deterministically before the outer guard fires.
+        let outer_timeout = SPP_CONNECT_TIMEOUT + Duration::from_secs(2);
+        let (mut link, mut rx) = tokio::time::timeout(outer_timeout, connect_fut)
             .await
             .map_err(|_| {
                 TransportError::Timeout(
@@ -663,10 +669,16 @@ impl BudsSession {
             opcode::NOTIFY_DEVICE_CONFIG => {
                 if let Ok(tlvs) = DeviceConfigTlv::decode_all(frame.command_params()) {
                     for tlv in tlvs {
-                        self.verified_configs.insert(tlv.config_id);
+                        if !tlv.value.is_empty() {
+                            self.verified_configs.insert(tlv.config_id);
+                        }
                         if tlv.config_id == config_id::FIND_DEVICE && tlv.value.first() == Some(&0)
                         {
-                            self.active_find_mask = 0;
+                            match tlv.value.get(1).copied() {
+                                Some(1) => self.active_find_mask &= !0b01,
+                                Some(2) => self.active_find_mask &= !0b10,
+                                _ => self.active_find_mask = 0,
+                            }
                         }
                         let _ = self.events_tx.send(SessionEvent::ConfigNotified {
                             config_id: tlv.config_id,
@@ -722,7 +734,9 @@ impl BudsSession {
         let resp = self.exchange(build_get_configs(seq, ids)).await?;
         let tlvs = DeviceConfigTlv::decode_all(resp.response_params())?;
         for tlv in &tlvs {
-            self.verified_configs.insert(tlv.config_id);
+            if !tlv.value.is_empty() {
+                self.verified_configs.insert(tlv.config_id);
+            }
         }
         Ok(tlvs)
     }
@@ -739,7 +753,9 @@ impl BudsSession {
             .await?;
         let tlvs = DeviceConfigTlv::decode_all(resp.response_params())?;
         for tlv in &tlvs {
-            self.verified_configs.insert(tlv.config_id);
+            if !tlv.value.is_empty() {
+                self.verified_configs.insert(tlv.config_id);
+            }
         }
         Ok(tlvs)
     }
@@ -771,7 +787,6 @@ impl BudsSession {
         let seq = alloc_global_seq();
         let frame = build_set_config(seq, cfg_id, vec![u8::from(start)])?;
         let _ = self.exchange(frame).await?;
-        self.verified_configs.insert(cfg_id);
         Ok(())
     }
 
@@ -786,7 +801,6 @@ impl BudsSession {
         let seq = alloc_global_seq();
         let frame = build_set_config(seq, cfg_id, vec![u8::from(start)])?;
         let _ = self.exchange_once(frame, timeout_ms).await?;
-        self.verified_configs.insert(cfg_id);
         Ok(())
     }
 
@@ -850,13 +864,14 @@ impl BudsSession {
         }
     }
 
-    /// Starts or stops Find Device (`0x09`) and remembers active ring state for teardown stop.
+    /// Starts or stops Find Device (config `0x0009`) and remembers active ring state for teardown stop.
     pub async fn set_find_device(
         &mut self,
         ringing: bool,
         target: FindTarget,
     ) -> Result<(), TransportError> {
         let bits = Self::find_target_bits(target);
+        let prev_mask = self.active_find_mask;
         if ringing {
             // Mark optimistically before transmit so a timeout after the buds already started
             // ringing still sends a stop on teardown.
@@ -875,7 +890,7 @@ impl BudsSession {
             }
             Err(err) => {
                 if ringing && !matches!(err, TransportError::Timeout(_)) {
-                    self.active_find_mask &= !bits;
+                    self.active_find_mask = prev_mask;
                 }
                 Err(err)
             }
