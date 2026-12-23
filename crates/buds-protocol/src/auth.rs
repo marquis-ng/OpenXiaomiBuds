@@ -1,8 +1,12 @@
 //! BLE raw (unframed) and SPP (`0x50`/`0x51`) mutual authentication state machines.
 
+use std::time::Instant;
+
 use crate::ProtocolError;
 use crate::cipher::auth_transform;
-use crate::frame::{RcspFrame, flags, opcode};
+use crate::frame::{
+    FRAME_MAGIC, FRAME_STALL_TIMEOUT, FRAME_TERMINATOR, MAX_PAYLOAD_LEN, RcspFrame, flags, opcode,
+};
 
 /// 5-byte BLE raw pass token (`02 70 61 73 73` = `0x02 || "pass"`).
 pub const BLE_PASS_TOKEN: [u8; 5] = [0x02, b'p', b'a', b's', b's'];
@@ -27,8 +31,8 @@ pub struct BleAuthMachine {
     state: BleAuthState,
     host_challenge: [u8; 16],
     rx_buf: Vec<u8>,
-    skip_rcsp_remaining: usize,
-    skip_rcsp_hdr: Vec<u8>,
+    rcsp_buf: Vec<u8>,
+    rcsp_pending_since: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +50,8 @@ impl BleAuthMachine {
             state: BleAuthState::Init,
             host_challenge,
             rx_buf: Vec::new(),
-            skip_rcsp_remaining: 0,
-            skip_rcsp_hdr: Vec::new(),
+            rcsp_buf: Vec::new(),
+            rcsp_pending_since: None,
         }
     }
 
@@ -70,82 +74,104 @@ impl BleAuthMachine {
     pub fn start(&mut self) -> Vec<u8> {
         self.state = BleAuthState::WaitingDeviceResponse;
         self.rx_buf.clear();
-        self.skip_rcsp_remaining = 0;
-        self.skip_rcsp_hdr.clear();
+        self.rcsp_buf.clear();
+        self.rcsp_pending_since = None;
         let mut out = Vec::with_capacity(17);
         out.push(0x00);
         out.extend_from_slice(&self.host_challenge);
         out
     }
 
-    /// Strips unsolicited RCSP frames (`FE DC BA ... EF`) that arrive during raw BLE auth,
-    /// including frames fragmented across multiple BLE notifications.
-    fn strip_unsolicited_rcsp<'a>(&mut self, mut slice: &'a [u8]) -> &'a [u8] {
-        if !self.skip_rcsp_hdr.is_empty() {
-            let need = 7usize.saturating_sub(self.skip_rcsp_hdr.len());
-            let take = need.min(slice.len());
-            self.skip_rcsp_hdr.extend_from_slice(&slice[..take]);
-            slice = &slice[take..];
-            if self.skip_rcsp_hdr.len() == 7 {
-                let payload_len = usize::from(u16::from_be_bytes([
-                    self.skip_rcsp_hdr[5],
-                    self.skip_rcsp_hdr[6],
-                ]));
-                self.skip_rcsp_hdr.clear();
-                if payload_len <= crate::frame::MAX_PAYLOAD_LEN {
-                    // Total RCSP frame is 7-byte header + payload_len + 1-byte 0xEF terminator.
-                    self.skip_rcsp_remaining = 1 + payload_len;
-                }
-            } else {
-                return &[];
+    /// Strips complete unsolicited RCSP frames (`FE DC BA ... EF`) from `buf`, buffering
+    /// fragmented candidates until `0xEF` can be verified or `FRAME_STALL_TIMEOUT` elapses.
+    ///
+    /// Appends any leading non-RCSP bytes to `out_non_rcsp`, leaving any pending incomplete
+    /// candidate RCSP frame in `buf`.
+    fn drain_rcsp_candidates(
+        buf: &mut Vec<u8>,
+        pending_since: &mut Option<Instant>,
+        out_non_rcsp: &mut Vec<u8>,
+    ) {
+        let mut cursor = 0usize;
+        while cursor < buf.len() {
+            let cur = &buf[cursor..];
+            if !cur.starts_with(&FRAME_MAGIC) {
+                out_non_rcsp.push(cur[0]);
+                cursor += 1;
+                *pending_since = None;
+                continue;
             }
-        }
-        if self.skip_rcsp_remaining > 0 {
-            let drop_n = self.skip_rcsp_remaining.min(slice.len());
-            self.skip_rcsp_remaining -= drop_n;
-            slice = &slice[drop_n..];
-        }
-        while slice.starts_with(&[0xFE, 0xDC, 0xBA]) {
-            if slice.len() >= 7 {
-                let payload_len = usize::from(u16::from_be_bytes([slice[5], slice[6]]));
-                if payload_len > crate::frame::MAX_PAYLOAD_LEN {
-                    slice = &slice[7..];
+            let stalled = pending_since.is_some_and(|since| since.elapsed() > FRAME_STALL_TIMEOUT);
+            if cur.len() >= 7 {
+                let payload_len = usize::from(u16::from_be_bytes([cur[5], cur[6]]));
+                if payload_len > MAX_PAYLOAD_LEN {
+                    out_non_rcsp.push(cur[0]);
+                    cursor += 1;
+                    *pending_since = None;
                     continue;
                 }
                 let total_len = 8 + payload_len;
-                if slice.len() >= total_len {
-                    slice = &slice[total_len..];
+                if cur.len() >= total_len {
+                    if cur[total_len - 1] == FRAME_TERMINATOR {
+                        cursor += total_len;
+                    } else {
+                        out_non_rcsp.push(cur[0]);
+                        cursor += 1;
+                    }
+                    *pending_since = None;
+                } else if stalled {
+                    out_non_rcsp.push(cur[0]);
+                    cursor += 1;
+                    *pending_since = None;
                 } else {
-                    self.skip_rcsp_remaining = total_len - slice.len();
-                    return &[];
+                    pending_since.get_or_insert_with(Instant::now);
+                    if cursor > 0 {
+                        buf.drain(..cursor);
+                    }
+                    return;
                 }
+            } else if stalled {
+                out_non_rcsp.push(cur[0]);
+                cursor += 1;
+                *pending_since = None;
             } else {
-                self.skip_rcsp_hdr.extend_from_slice(slice);
-                return &[];
+                pending_since.get_or_insert_with(Instant::now);
+                if cursor > 0 {
+                    buf.drain(..cursor);
+                }
+                return;
             }
         }
-        slice
+        buf.clear();
+        *pending_since = None;
     }
 
     fn strip_leading_rcsp_from_rx_buf(&mut self) {
-        while self.rx_buf.starts_with(&[0xFE, 0xDC, 0xBA]) {
+        while self.rx_buf.starts_with(&FRAME_MAGIC) {
             if self.rx_buf.len() >= 7 {
                 let payload_len = usize::from(u16::from_be_bytes([self.rx_buf[5], self.rx_buf[6]]));
-                if payload_len > crate::frame::MAX_PAYLOAD_LEN {
-                    self.rx_buf.drain(..7);
+                if payload_len > MAX_PAYLOAD_LEN {
+                    self.rx_buf.drain(..1);
                     continue;
                 }
                 let total_len = 8 + payload_len;
                 if self.rx_buf.len() >= total_len {
-                    self.rx_buf.drain(..total_len);
+                    if self.rx_buf[total_len - 1] == FRAME_TERMINATOR {
+                        self.rx_buf.drain(..total_len);
+                    } else {
+                        self.rx_buf.drain(..1);
+                    }
                 } else {
-                    self.skip_rcsp_remaining = total_len - self.rx_buf.len();
+                    // Move incomplete candidate into rcsp_buf so future chunks verify 0xEF.
+                    self.rcsp_buf.extend_from_slice(&self.rx_buf);
                     self.rx_buf.clear();
+                    self.rcsp_pending_since.get_or_insert_with(Instant::now);
                     return;
                 }
             } else {
-                self.skip_rcsp_hdr.extend_from_slice(&self.rx_buf);
+                self.rcsp_buf.extend_from_slice(&self.rx_buf);
                 self.rx_buf.clear();
+                self.rcsp_pending_since.get_or_insert_with(Instant::now);
                 return;
             }
         }
@@ -153,20 +179,35 @@ impl BleAuthMachine {
 
     /// Processes an incoming raw BLE notification during authentication, buffering split chunks.
     pub fn on_notify(&mut self, data: &[u8]) -> Result<BleAuthAction, ProtocolError> {
-        const MAX_AUTH_RX_BUF: usize = crate::frame::MAX_PAYLOAD_LEN + 8;
+        const MAX_AUTH_RX_BUF: usize = (MAX_PAYLOAD_LEN + 8) * 2;
         if !matches!(self.state, BleAuthState::Init | BleAuthState::Authenticated) {
-            let slice = self.strip_unsolicited_rcsp(data);
-            if slice.is_empty() && self.rx_buf.is_empty() {
-                return Ok(BleAuthAction::Continue);
-            }
-            if !slice.is_empty() {
-                if self.rx_buf.len().saturating_add(slice.len()) > MAX_AUTH_RX_BUF {
+            let mut filtered = Vec::new();
+            if !self.rcsp_buf.is_empty() || data.starts_with(&FRAME_MAGIC) {
+                if self.rcsp_buf.len().saturating_add(data.len()) > MAX_AUTH_RX_BUF {
+                    self.rcsp_buf.clear();
+                    self.rcsp_pending_since = None;
                     self.rx_buf.clear();
                     return Err(ProtocolError::AuthFailed(
                         "BLE auth receive buffer exceeded limit",
                     ));
                 }
-                self.rx_buf.extend_from_slice(slice);
+                self.rcsp_buf.extend_from_slice(data);
+                Self::drain_rcsp_candidates(
+                    &mut self.rcsp_buf,
+                    &mut self.rcsp_pending_since,
+                    &mut filtered,
+                );
+            } else {
+                filtered.extend_from_slice(data);
+            }
+            if !filtered.is_empty() {
+                if self.rx_buf.len().saturating_add(filtered.len()) > MAX_AUTH_RX_BUF {
+                    self.rx_buf.clear();
+                    return Err(ProtocolError::AuthFailed(
+                        "BLE auth receive buffer exceeded limit",
+                    ));
+                }
+                self.rx_buf.extend_from_slice(&filtered);
             }
             self.strip_leading_rcsp_from_rx_buf();
             if self.rx_buf.is_empty() {
@@ -803,8 +844,28 @@ mod tests {
             machine.on_notify(&malformed),
             Ok(BleAuthAction::Continue)
         ));
-        assert_eq!(machine.skip_rcsp_remaining, 0);
-        assert_eq!(machine.rx_buf, [] as [u8; 0]);
+        assert!(machine.rcsp_pending_since.is_none());
+        // Advances by 1 byte on oversized payload_len instead of blindly swallowing 7 bytes.
+        assert_eq!(machine.rx_buf, malformed[1..]);
+    }
+
+    #[test]
+    fn ble_raw_auth_verifies_terminator_on_fragmented_rcsp() {
+        let host_r1 = [0x33u8; 16];
+        let mut machine = BleAuthMachine::new(host_r1);
+        let _ = machine.start();
+
+        // Split header: FE DC BA 00 0E 00 04 (total_len = 12), followed by bad terminator 0x99.
+        assert_eq!(
+            machine.on_notify(&[0xFE, 0xDC, 0xBA, 0x00]).unwrap(),
+            BleAuthAction::Continue
+        );
+        assert!(machine.rcsp_pending_since.is_some());
+        let mut rest = vec![0x0E, 0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0x99];
+        rest.extend_from_slice(&[0x01; 17]);
+        // Must NOT silently swallow subsequent bytes as a valid RCSP frame; instead resyncs by 1 byte
+        // and rejects the resulting 0xDC-prefixed packet as AuthFailed.
+        assert!(machine.on_notify(&rest).is_err());
     }
 
     #[test]

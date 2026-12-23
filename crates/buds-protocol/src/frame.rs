@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::ProtocolError;
 
-const FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const FRAME_MAGIC: [u8; 3] = [0xFE, 0xDC, 0xBA];
 pub const FRAME_TERMINATOR: u8 = 0xEF;
@@ -144,8 +144,12 @@ impl RcspFrame {
 
     /// Encodes the frame onto the wire.
     pub fn encode(&self) -> Vec<u8> {
-        debug_assert!(self.payload.len() <= MAX_PAYLOAD_LEN);
-        let len = u16::try_from(self.payload.len()).unwrap_or(u16::MAX);
+        assert!(
+            self.payload.len() <= MAX_PAYLOAD_LEN,
+            "RCSP payload length {} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})",
+            self.payload.len()
+        );
+        let len = u16::try_from(self.payload.len()).expect("MAX_PAYLOAD_LEN fits in u16");
         let mut out = Vec::with_capacity(8 + self.payload.len());
         out.extend_from_slice(&FRAME_MAGIC);
         out.push(self.flags);
@@ -202,12 +206,25 @@ impl RcspFrame {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    offset: usize,
     pending_since: Option<Instant>,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn compact(&mut self) {
+        if self.offset == 0 {
+            return;
+        }
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..self.offset);
+        }
+        self.offset = 0;
     }
 
     /// Appends incoming transport bytes and extracts all complete frames.
@@ -229,44 +246,45 @@ impl FrameDecoder {
             .pending_since
             .is_some_and(|since| since.elapsed() > FRAME_STALL_TIMEOUT);
         self.buf.extend_from_slice(chunk);
+        let cur = &self.buf[self.offset..];
         // Only abandon a stalled partial frame if a newer FE DC BA magic arrived after it
         // AND the leading bytes do not already form a complete, valid frame whose final chunk
         // merely arrived >5s later (even if its payload contains FE DC BA).
-        let completes_valid_frame = self.buf.len() >= 8 && self.buf[0..3] == FRAME_MAGIC && {
-            let payload_len = usize::from(u16::from_be_bytes([self.buf[5], self.buf[6]]));
+        let completes_valid_frame = cur.len() >= 8 && cur[0..3] == FRAME_MAGIC && {
+            let payload_len = usize::from(u16::from_be_bytes([cur[5], cur[6]]));
             let total = 7 + payload_len + 1;
             payload_len <= MAX_PAYLOAD_LEN
-                && self.buf.len() >= total
-                && self.buf[total - 1] == FRAME_TERMINATOR
+                && cur.len() >= total
+                && cur[total - 1] == FRAME_TERMINATOR
         };
         if was_stalled
             && !completes_valid_frame
-            && self.buf.len() >= 6
-            && let Some(next_magic) = self.buf[3..].windows(3).position(|w| w == FRAME_MAGIC)
+            && cur.len() >= 6
+            && let Some(next_magic) = cur[3..].windows(3).position(|w| w == FRAME_MAGIC)
         {
-            self.buf.drain(..3 + next_magic);
+            self.offset += 3 + next_magic;
             self.pending_since = None;
         }
 
         loop {
-            if self.buf.len() < 8 {
-                if self.buf.is_empty() {
+            let cur = &self.buf[self.offset..];
+            if cur.len() < 8 {
+                if cur.is_empty() {
                     self.pending_since = None;
                 } else {
                     self.pending_since.get_or_insert_with(Instant::now);
                 }
                 break;
             }
-            if self.buf[0..3] != FRAME_MAGIC {
-                if let Some(pos) = self.buf.windows(3).position(|w| w == FRAME_MAGIC) {
-                    self.buf.drain(..pos);
+            if cur[0..3] != FRAME_MAGIC {
+                if let Some(pos) = cur.windows(3).position(|w| w == FRAME_MAGIC) {
+                    self.offset += pos;
                     continue;
                 }
                 // Retain up to 2 trailing bytes in case `FE DC BA` is split across chunks.
-                let keep = self.buf.len().min(2);
-                let drop_len = self.buf.len() - keep;
-                self.buf.drain(..drop_len);
-                if self.buf.is_empty() {
+                let keep = cur.len().min(2);
+                self.offset += cur.len() - keep;
+                if self.offset >= self.buf.len() {
                     self.pending_since = None;
                 } else {
                     self.pending_since.get_or_insert_with(Instant::now);
@@ -274,28 +292,29 @@ impl FrameDecoder {
                 break;
             }
 
-            let payload_len = usize::from(u16::from_be_bytes([self.buf[5], self.buf[6]]));
+            let payload_len = usize::from(u16::from_be_bytes([cur[5], cur[6]]));
             if payload_len > MAX_PAYLOAD_LEN {
                 // Skip past the false magic byte and attempt resync on any subsequent frame.
-                self.buf.drain(..1);
+                self.offset += 1;
                 continue;
             }
 
             let total = 7 + payload_len + 1;
-            if self.buf.len() < total {
+            if cur.len() < total {
                 self.pending_since.get_or_insert_with(Instant::now);
                 break;
             }
 
-            let Ok((frame, consumed)) = RcspFrame::decode(&self.buf[..total]) else {
-                self.buf.drain(..1);
+            let Ok((frame, consumed)) = RcspFrame::decode(&cur[..total]) else {
+                self.offset += 1;
                 self.pending_since = None;
                 continue;
             };
-            self.buf.drain(..consumed);
+            self.offset += consumed;
             self.pending_since = None;
             frames.push(frame);
         }
+        self.compact();
     }
 }
 
