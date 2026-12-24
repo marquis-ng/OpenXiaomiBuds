@@ -411,6 +411,7 @@ async fn run_worker_loop<F>(
                 let is_session_scoped = !matches!(
                     cmd,
                     WorkerCommand::SyncCatalog
+                        | WorkerCommand::ClearCache
                         | WorkerCommand::FetchDeviceImage { .. }
                         | WorkerCommand::RefreshDevices
                         | WorkerCommand::Connect { .. }
@@ -877,7 +878,7 @@ async fn read_run_info_and_emit<F: Fn(AppMessage)>(
     session: &mut BudsSession,
     generation: u64,
     on_msg: &F,
-) {
+) -> bool {
     match session.read_run_info().await {
         Ok(run_info) => {
             on_msg(AppMessage::RunInfoLoaded {
@@ -887,8 +888,12 @@ async fn read_run_info_and_emit<F: Fn(AppMessage)>(
                 edr_address: run_info.edr_address,
                 ble_address: run_info.ble_address,
             });
+            true
         }
-        Err(err) => tracing::debug!(%err, "run info read failed"),
+        Err(err) => {
+            tracing::debug!(%err, "run info read failed");
+            false
+        }
     }
 }
 
@@ -1097,7 +1102,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         }
         WorkerCommand::SetNoiseMode(mode) => {
             if let Some(s) = ctx.session.as_mut() {
-                if let Err(err) = s.set_noise_mode(mode).await {
+                let write_failed = if let Err(err) = s.set_noise_mode(mode).await {
                     let hint = if mode == NoiseMode::Anc {
                         "put in both earphones and try again"
                     } else {
@@ -1107,10 +1112,21 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                         generation: r#gen,
                         message: format_write_error("switch noise mode", hint, &err),
                     });
-                }
-                read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+                    true
+                } else {
+                    false
+                };
+                read_and_emit_after_write(s, r#gen, config_id::NOISE_LEVEL, write_failed, on_msg)
+                    .await;
                 if s.is_config_verified(config_id::COMMUTING_IMMERSE) {
-                    read_and_emit(s, r#gen, config_id::COMMUTING_IMMERSE, on_msg).await;
+                    read_and_emit_after_write(
+                        s,
+                        r#gen,
+                        config_id::COMMUTING_IMMERSE,
+                        write_failed,
+                        on_msg,
+                    )
+                    .await;
                 }
             }
         }
@@ -1135,13 +1151,24 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         }
         WorkerCommand::SetWearDetection(enabled) => {
             if let Some(s) = ctx.session.as_mut() {
-                if let Err(err) = s.set_wear_detection(enabled).await {
+                let write_failed = if let Err(err) = s.set_wear_detection(enabled).await {
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
                         message: format!("Couldn't update In-ear detection ({err})"),
                     });
+                    true
+                } else {
+                    false
+                };
+                if !read_run_info_and_emit(s, r#gen, on_msg).await && write_failed {
+                    on_msg(AppMessage::RunInfoLoaded {
+                        generation: r#gen,
+                        wear_detection: Some(!enabled),
+                        anc_mode: None,
+                        edr_address: None,
+                        ble_address: None,
+                    });
                 }
-                read_run_info_and_emit(s, r#gen, on_msg).await;
             }
         }
         WorkerCommand::WriteConfig {
@@ -1189,10 +1216,17 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 }
                 match clear_peer {
                     Some(PeerClear::Config(peer_id)) => {
-                        read_and_emit(s, r#gen, peer_id, on_msg).await;
+                        read_and_emit_after_write(s, r#gen, peer_id, write_failed, on_msg).await;
                     }
                     Some(PeerClear::LegacyAutoNoise) => {
-                        read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+                        read_and_emit_after_write(
+                            s,
+                            r#gen,
+                            config_id::NOISE_LEVEL,
+                            write_failed,
+                            on_msg,
+                        )
+                        .await;
                     }
                     None => {}
                 }
@@ -1432,6 +1466,12 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                 }
             }
             if let Err(err) = write_res {
+                if actual_vs.is_none() {
+                    on_msg(AppMessage::ConfigRevert {
+                        generation,
+                        config_id: config_id::VIRTUAL_SURROUND,
+                    });
+                }
                 on_msg(AppMessage::ErrorOccurred {
                     generation,
                     message: format_write_error(
@@ -1558,7 +1598,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             } else {
                 config_id::SPATIAL_AUDIO
             };
-            read_and_emit(s, generation, read_id, on_msg).await;
+            read_and_emit_after_write(s, generation, read_id, true, on_msg).await;
 
             on_msg(AppMessage::ErrorOccurred {
                 generation,
@@ -1600,6 +1640,12 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             break;
         }
     }
+    if write_res.is_err() && actual_spatial.is_none() {
+        on_msg(AppMessage::ConfigRevert {
+            generation,
+            config_id: read_ids[0],
+        });
+    }
 
     // Keep 0x0036 (Scene rendering) in sync with Spatial audio: on multi-scene buds like
     // Redmi Buds 8 Pro (P76), 0x1D alone with 0x36=[00] can leave spatial DSP inactive.
@@ -1620,7 +1666,14 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
         }
     }
     if s.is_config_verified(config_id::SCENE_RENDERING) {
-        read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
+        read_and_emit_after_write(
+            s,
+            generation,
+            config_id::SCENE_RENDERING,
+            write_res.is_err(),
+            on_msg,
+        )
+        .await;
     }
 
     if let Err(err) = write_res {

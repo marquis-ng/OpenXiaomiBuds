@@ -42,13 +42,60 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
+fn process_matches_exe(pid: u32, expected_exe: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows_core::PWSTR;
+
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        // If the existing instance runs elevated, `OpenProcess` returns ACCESS_DENIED;
+        // allow the title + WinUI class match rather than regressing elevation activation.
+        return true;
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = u32::try_from(buf.len()).unwrap_or(1024);
+    // SAFETY: `handle` is open and `buf` is a valid writable UTF-16 buffer of `len` units.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+        .is_ok()
+    };
+    // SAFETY: `handle` was opened by `OpenProcess` and is closed once here.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok {
+        return false;
+    }
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    let actual = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+    actual.eq_ignore_ascii_case(expected_exe)
+}
+
+#[cfg(windows)]
 fn focus_existing_window() {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowTextW, IsIconic, PostMessageW, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, ShowWindowAsync,
+        EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
     };
     use windows_core::BOOL;
+
+    struct EnumCtx {
+        current_pid: u32,
+        expected_exe: Option<String>,
+        found: HWND,
+    }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let mut title = [0u16; 64];
@@ -74,23 +121,42 @@ fn focus_existing_window() {
             return BOOL(1);
         };
         let class_name = String::from_utf16_lossy(&class[..class_len]);
-        if class_name == "Microsoft.UI.Windowing.DesktopWindow"
-            || class_name == "WinUIDesktopWin32WindowClass"
+        if class_name != "Microsoft.UI.Windowing.DesktopWindow"
+            && class_name != "WinUIDesktopWin32WindowClass"
         {
-            // SAFETY: `lparam` points to `found: HWND` on the caller's stack for the duration of `EnumWindows`.
-            unsafe {
-                let out = lparam.0 as *mut HWND;
-                *out = hwnd;
-            }
-            return BOOL(0);
+            return BOOL(1);
         }
-        BOOL(1)
+
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid writable `u32` pointer for `GetWindowThreadProcessId`.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        }
+        // SAFETY: `lparam` points to `ctx: EnumCtx` on the caller's stack for the duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+        if pid == 0 || pid == ctx.current_pid {
+            return BOOL(1);
+        }
+        if let Some(ref expected) = ctx.expected_exe
+            && !process_matches_exe(pid, expected)
+        {
+            return BOOL(1);
+        }
+        ctx.found = hwnd;
+        BOOL(0)
     }
 
-    let mut found = HWND::default();
-    // SAFETY: `found` lives on the stack for the entire synchronous `EnumWindows` call.
+    let mut ctx = EnumCtx {
+        current_pid: std::process::id(),
+        expected_exe: std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned)),
+        found: HWND::default(),
+    };
+    // SAFETY: `ctx` lives on the stack for the entire synchronous `EnumWindows` call.
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut found as isize));
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut ctx as isize));
+        let found = ctx.found;
         if !found.is_invalid() {
             tray::uncloak_window(found);
             let activate_msg = tray::activate_message_id();

@@ -648,19 +648,23 @@ fn show_context_menu(tray_hwnd: HWND, shared: &Arc<TrayShared>) {
     // Re-fetch `GWLP_USERDATA` after the nested loop unwinds.
     let state_ptr = unsafe { GetWindowLongPtrW(tray_hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
     let mut should_destroy = false;
+    let mut should_remove_icon = false;
     if !state_ptr.is_null() {
-        // SAFETY: `state_ptr` is owned exclusively by this single-threaded message loop.
-        let state = unsafe { &mut *state_ptr };
-        let pending_destroy = state.menu_state == MenuState::OpenPendingDestroy;
-        state.menu_state = MenuState::Idle;
-        if selected == IDM_QUIT {
-            remove_tray_icon(tray_hwnd, state);
-        }
-        if pending_destroy {
-            unregister_hotkey(tray_hwnd, state);
-            remove_tray_icon(tray_hwnd, state);
-            should_destroy = true;
-        }
+        // SAFETY: Short borrow with no Win32 IPC calls inside; dropped before `remove_tray_icon`.
+        let pending_destroy = unsafe {
+            let state = &mut *state_ptr;
+            let pending = state.menu_state == MenuState::OpenPendingDestroy;
+            state.menu_state = MenuState::Idle;
+            if pending {
+                unregister_hotkey(tray_hwnd, state);
+            }
+            pending
+        };
+        should_remove_icon = selected == IDM_QUIT || pending_destroy;
+        should_destroy = pending_destroy;
+    }
+    if should_remove_icon && !state_ptr.is_null() {
+        remove_tray_icon(tray_hwnd, state_ptr);
     }
 
     if selected == IDM_OPEN {
@@ -871,9 +875,14 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
         }
     } else {
         // SAFETY: `state_ptr` is owned by this thread until `WM_NCDESTROY` runs on the message loop.
+        // `sync_tray_icon` invokes `Shell_NotifyIconW`, which may pump `WM_QUIT_WORKER` / `WM_NCDESTROY`
+        // and free `state_ptr`, so re-verify `GWLP_USERDATA` before dereferencing it.
         unsafe {
             sync_tray_icon(hwnd, state_ptr);
-            sync_hotkey(hwnd, &mut *state_ptr);
+            let live_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+            if live_ptr == state_ptr {
+                sync_hotkey(hwnd, &mut *state_ptr);
+            }
         }
     }
 

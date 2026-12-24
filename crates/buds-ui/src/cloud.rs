@@ -165,9 +165,12 @@ fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
     let factory: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
 
+    // SAFETY: `factory` is a valid WIC COM factory on this thread.
     let in_stream = unsafe { factory.CreateStream() }.ok()?;
+    // SAFETY: `input_bytes` remains alive and immutable until `in_stream` is dropped at function exit.
     unsafe { in_stream.InitializeFromMemory(input_bytes) }.ok()?;
 
+    // SAFETY: `in_stream` is initialized from `input_bytes`; null vendor GUID selects any matching codec.
     let decoder = unsafe {
         factory.CreateDecoderFromStream(
             &in_stream,
@@ -176,16 +179,20 @@ fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
         )
     }
     .ok()?;
+    // SAFETY: `decoder` is a valid WIC bitmap decoder; frame 0 is queried and checked for error.
     let frame = unsafe { decoder.GetFrame(0) }.ok()?;
 
     let mut width = 0u32;
     let mut height = 0u32;
+    // SAFETY: `width` and `height` are valid writable `u32` out-pointers.
     unsafe { frame.GetSize(&raw mut width, &raw mut height) }.ok()?;
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return None;
     }
 
+    // SAFETY: `factory` is a valid WIC COM factory.
     let converter = unsafe { factory.CreateFormatConverter() }.ok()?;
+    // SAFETY: `frame` is a valid `IWICBitmapSource` and `GUID_WICPixelFormat32bppBGRA` is a static format GUID.
     unsafe {
         converter.Initialize(
             &frame,
@@ -201,6 +208,7 @@ fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
     let src_stride = width.checked_mul(4)?;
     let src_len = usize::try_from(src_stride.checked_mul(height)?).ok()?;
     let mut src_pixels = vec![0u8; src_len];
+    // SAFETY: `src_pixels` has length `src_stride * height` matching the converter's BGRA32 dimensions.
     unsafe { converter.CopyPixels(std::ptr::null(), src_stride, &mut src_pixels) }.ok()?;
 
     let src_row_bytes = usize::try_from(src_stride).ok()?;
@@ -249,8 +257,10 @@ fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
 
     // SAFETY: `SHCreateMemStream(None)` allocates a growable in-memory COM `IStream`.
     let out_stream = unsafe { SHCreateMemStream(None) }?;
+    // SAFETY: `factory` is valid and `GUID_ContainerFormatPng` is a built-in WIC container format.
     let encoder =
         unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) }.ok()?;
+    // SAFETY: `out_stream` is a valid writable in-memory COM `IStream`.
     unsafe {
         encoder.Initialize(
             &out_stream,
@@ -260,25 +270,35 @@ fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
     .ok()?;
 
     let mut enc_frame = None;
+    // SAFETY: `enc_frame` is a valid out-pointer; null property bag requests default PNG options.
     unsafe { encoder.CreateNewFrame(&raw mut enc_frame, std::ptr::null_mut()) }.ok()?;
     let enc_frame = enc_frame?;
+    // SAFETY: `enc_frame` is a newly created uninitialized WIC frame encoder.
     unsafe { enc_frame.Initialize(None) }.ok()?;
+    // SAFETY: `side` is non-zero and bounded by the decoded source dimensions (<= 4096).
     unsafe { enc_frame.SetSize(side, side) }.ok()?;
     let mut pixel_format = GUID_WICPixelFormat32bppBGRA;
+    // SAFETY: `pixel_format` is a valid mutable `GUID` in/out parameter.
     unsafe { enc_frame.SetPixelFormat(&raw mut pixel_format) }.ok()?;
+    // SAFETY: `dst_pixels` has length `dst_stride * side` matching the configured BGRA32 frame size.
     unsafe { enc_frame.WritePixels(side, dst_stride, &dst_pixels) }.ok()?;
+    // SAFETY: Finalizes the encoded PNG frame after all scanlines have been written.
     unsafe { enc_frame.Commit() }.ok()?;
+    // SAFETY: Flushes the PNG container stream after the frame is committed.
     unsafe { encoder.Commit() }.ok()?;
 
     let mut stat = windows::Win32::System::Com::STATSTG::default();
+    // SAFETY: `stat` is a valid writable `STATSTG`; `STATFLAG_NONAME` avoids allocating a `pwcsName`.
     unsafe { out_stream.Stat(&raw mut stat, STATFLAG_NONAME) }.ok()?;
     let out_len = usize::try_from(stat.cbSize).ok()?;
     if out_len == 0 || out_len > MAX_IMAGE_BYTES {
         return None;
     }
+    // SAFETY: Rewinds `out_stream` to offset 0 before reading back the encoded PNG bytes.
     unsafe { out_stream.Seek(0, STREAM_SEEK_SET, None) }.ok()?;
     let mut out_bytes = vec![0u8; out_len];
     let mut read = 0u32;
+    // SAFETY: `out_bytes` has capacity and length `out_len`, and `read` is a valid writable `u32`.
     let hr = unsafe {
         out_stream.Read(
             out_bytes.as_mut_ptr().cast(),
@@ -641,7 +661,8 @@ fn winhttp_request(
     let (body_ptr, body_len) = match body {
         Some(b) => (
             Some(b.as_ptr().cast::<core::ffi::c_void>()),
-            u32::try_from(b.len()).unwrap_or(0),
+            u32::try_from(b.len())
+                .map_err(|_| "WinHTTP request body exceeds u32::MAX".to_string())?,
         ),
         None => (None, 0),
     };

@@ -30,6 +30,9 @@ const LOW_BATTERY_RESET_PERCENT: u8 = 25;
 /// who haven't charged their earbuds later in the day).
 const RECONNECT_REMIND_COOLDOWN: Duration = Duration::from_mins(30);
 
+/// Cooldown after a failed Windows Toast call before retrying on subsequent battery updates.
+const TOAST_ERROR_BACKOFF: Duration = Duration::from_secs(60);
+
 /// Matches `AppUserModelID` registered by the Inno Setup installer Start Menu shortcut and
 /// self-registered under `HKCU\Software\Classes\AppUserModelId\OpenXiaomiBuds.App` for
 /// portable / `cargo run` launches.
@@ -66,6 +69,7 @@ struct DeviceAlertState {
     right_tier: AlertTier,
     case_tier: AlertTier,
     last_notified_at: Option<Instant>,
+    last_error_at: Option<Instant>,
 }
 
 /// Tracks per-device, per-slot descending low-battery tiers (`20%` -> `10%` -> `5%`) and
@@ -128,6 +132,22 @@ impl LowBatteryTracker {
             return;
         }
 
+        if entry
+            .last_error_at
+            .is_some_and(|t| t.elapsed() < TOAST_ERROR_BACKOFF)
+        {
+            if next.left_tier < entry.left_tier {
+                entry.left_tier = next.left_tier;
+            }
+            if next.right_tier < entry.right_tier {
+                entry.right_tier = next.right_tier;
+            }
+            if next.case_tier < entry.case_tier {
+                entry.case_tier = next.case_tier;
+            }
+            return;
+        }
+
         let body = format_low_battery_body(&newly_low);
         let tag = device_toast_tag(device_key);
         let device_image = resolve_device_image();
@@ -141,10 +161,12 @@ impl LowBatteryTracker {
         ) {
             Ok(()) => {
                 next.last_notified_at = Some(Instant::now());
+                next.last_error_at = None;
                 *entry = next;
             }
             Err(err) => {
                 tracing::debug!(%err, "low-battery toast notification failed");
+                entry.last_error_at = Some(Instant::now());
                 // Still commit any unrelated slot tier resets (e.g., charging/recharged).
                 if next.left_tier < entry.left_tier {
                     entry.left_tier = next.left_tier;

@@ -2365,6 +2365,7 @@ impl Component for BudsDashboard {
             | AppMessage::SessionDisconnected { .. }
             | AppMessage::BatteryUpdated { .. }
             | AppMessage::ConfigUpdated { .. }
+            | AppMessage::ConfigRevert { .. }
             | AppMessage::InitialProbeCompleted { .. }
             | AppMessage::FindDeviceFailed { .. }
             | AppMessage::DeviceRenamed { .. }

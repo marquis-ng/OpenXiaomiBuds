@@ -439,8 +439,12 @@ mod imp {
                 if state.shutting_down || state.generation != my_gen || stop.load(Ordering::Acquire)
                 {
                     drop(state);
-                    stop.store(true, Ordering::Release);
-                    let _ = thread.join();
+                    PlaybackHandle {
+                        stop,
+                        exited,
+                        thread,
+                    }
+                    .join_bounded(Duration::from_millis(500));
                     return Err(0);
                 }
                 state.active = Some(PlaybackHandle {
