@@ -73,8 +73,11 @@ impl DeviceConfigTlv {
                     });
                 }
                 let inner_len = usize::from(u16::from_be_bytes([buf[idx + 3], buf[idx + 4]]));
+                #[allow(clippy::cast_possible_truncation)]
+                let wrapped_len = (4 + inner_len) as u8;
                 if len != 0
                     && len != u8::MAX
+                    && len != wrapped_len
                     && usize::from(len) != 4 + inner_len
                     && usize::from(len) != 2 + inner_len
                 {
@@ -234,5 +237,19 @@ mod tests {
             DeviceConfigTlv::decode_all(&raw),
             Err(ProtocolError::InvalidTlvLength(0x10))
         ));
+    }
+
+    #[test]
+    fn big_data_tlv_accepts_wrapped_outer_length() {
+        let payload = vec![0xAB; 260];
+        let mut wire = Vec::new();
+        wire.push((4usize + payload.len()) as u8); // 264 as u8 == 8
+        wire.extend_from_slice(&BIG_DATA_CONFIG_ID.to_be_bytes());
+        wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&payload);
+        let decoded = DeviceConfigTlv::decode_all(&wire).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].config_id, BIG_DATA_CONFIG_ID);
+        assert_eq!(decoded[0].value, payload);
     }
 }

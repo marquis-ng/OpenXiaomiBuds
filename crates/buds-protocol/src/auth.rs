@@ -162,15 +162,17 @@ impl BleAuthMachine {
                         self.rx_buf.drain(..1);
                     }
                 } else {
-                    // Move incomplete candidate into rcsp_buf so future chunks verify 0xEF.
-                    self.rcsp_buf.extend_from_slice(&self.rx_buf);
-                    self.rx_buf.clear();
+                    // Move incomplete candidate ahead of any buffered bytes so future chunks verify 0xEF.
+                    let mut merged = std::mem::take(&mut self.rx_buf);
+                    merged.extend_from_slice(&self.rcsp_buf);
+                    self.rcsp_buf = merged;
                     self.rcsp_pending_since.get_or_insert_with(Instant::now);
                     return;
                 }
             } else {
-                self.rcsp_buf.extend_from_slice(&self.rx_buf);
-                self.rx_buf.clear();
+                let mut merged = std::mem::take(&mut self.rx_buf);
+                merged.extend_from_slice(&self.rcsp_buf);
+                self.rcsp_buf = merged;
                 self.rcsp_pending_since.get_or_insert_with(Instant::now);
                 return;
             }
@@ -203,6 +205,8 @@ impl BleAuthMachine {
             if !filtered.is_empty() {
                 if self.rx_buf.len().saturating_add(filtered.len()) > MAX_AUTH_RX_BUF {
                     self.rx_buf.clear();
+                    self.rcsp_buf.clear();
+                    self.rcsp_pending_since = None;
                     return Err(ProtocolError::AuthFailed(
                         "BLE auth receive buffer exceeded limit",
                     ));
@@ -490,7 +494,6 @@ impl SppAuthMachine {
                     self.state = SppAuthState::Failed;
                     return Err(ProtocolError::AuthFailed("invalid device 0x50 payload"));
                 }
-                let peer_version = params[0];
                 let mut peer_challenge = [0u8; 16];
                 peer_challenge.copy_from_slice(&params[1..17]);
                 let proof = auth_transform(&peer_challenge);
@@ -498,7 +501,8 @@ impl SppAuthMachine {
                 let mut body = Vec::with_capacity(19);
                 body.push(0x00); // status success
                 body.push(seq);
-                body.push(peer_version);
+                // APK `BluetoothAuth.e` always responds with `versionResponse = 1`.
+                body.push(1);
                 body.extend_from_slice(&proof);
 
                 self.state = SppAuthState::AuthStageSelf;
@@ -522,13 +526,13 @@ impl SppAuthMachine {
                     self.state = SppAuthState::Failed;
                     return Err(ProtocolError::AuthFailed("invalid device 0x51 payload"));
                 }
-                let peer_version = params[0];
                 let pair_result = params[1];
                 // Always reply with `[status=0x00][seq][version]` before advancing or failing.
                 let reply = RcspFrame {
                     flags: flags::RESPONSE,
                     opcode: opcode::AUTH_RESULT,
-                    payload: vec![0x00, seq, peer_version],
+                    // APK `BluetoothAuth.r` always responds with `versionResponse = 1`.
+                    payload: vec![0x00, seq, 1],
                 };
                 if pair_result == 0x00 {
                     self.state = SppAuthState::Authenticated;
@@ -764,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn spp_auth_accepts_v2_and_echoes_peer_version() {
+    fn spp_auth_accepts_v2_and_responds_with_version_1() {
         let host_chal = [0x11u8; 16];
         let dev_chal = [0x22u8; 16];
         let mut m = SppAuthMachine::new(host_chal);
@@ -788,7 +792,7 @@ mod tests {
         let rev = RcspFrame::command(opcode::AUTH_CHALLENGE, 0x05, &rev_params, true);
         match m.on_frame(&rev).unwrap() {
             SppAuthAction::SendFrame(reply) => {
-                assert_eq!(reply.response_params()[0], 0x02);
+                assert_eq!(reply.response_params()[0], 0x01);
                 assert_eq!(&reply.response_params()[1..17], &auth_transform(&dev_chal));
             }
             other => panic!("expected SendFrame, got {other:?}"),

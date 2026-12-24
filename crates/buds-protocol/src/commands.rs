@@ -60,7 +60,7 @@ pub mod config_id {
     pub const COMMUTING_IMMERSE: u16 = 0x0067;
     /// Audio mode selector: `0x00` = Xiaomi dimensional audio, `0x01` = Dolby Audio.
     pub const DOLBY_AUDIO_SPATIAL_MODE: u16 = 0x0068;
-    /// Host Dolby support handshake sent on connect for Dolby-capable models (`func_id` 2020, `[0x01]` / `[0x00]`).
+    /// Host Dolby support flag (P76 `0x2717 / 0x50E3|0x50E5` only; `[0x01]` / `[0x00]`, global RAM flag).
     pub const DOLBY_AUDIO_IS_SUPPORTED: u16 = 0x0076;
     pub const DUAL_SYNC_STATUS: u16 = 0x007E;
     pub const NOTIFICATION_VOLUME: u16 = 0x00A1;
@@ -671,13 +671,10 @@ pub fn parse_custom_eq(val: &[u8]) -> Option<CustomEqState> {
     })
 }
 
-/// Parses config `0x0B` (`[mode][level]`, requires at least 2 bytes) into `(NoiseMode, Option<u8>)`.
+/// Parses config `0x0B` (`[mode]` or `[mode][level]`) into `(NoiseMode, Option<u8>)`.
 pub fn parse_noise_level(val: &[u8]) -> Option<(NoiseMode, Option<u8>)> {
-    if val.len() < 2 {
-        return None;
-    }
-    let mode = NoiseMode::from_u8(val[0])?;
-    Some((mode, Some(val[1])))
+    let mode = NoiseMode::from_u8(*val.first()?)?;
+    Some((mode, val.get(1).copied()))
 }
 
 /// Decodes `0x000C` (`WEAR_STATUS`) payload byte 0.
@@ -727,14 +724,16 @@ pub fn parse_notification_volume(
     }
 }
 
-/// Decodes `0x000D` (`VOICE_DETECTION` / `CallListenerConfig`): 2 bytes `[is_open, resume_seconds]`.
+/// Decodes `0x000D` (`VOICE_DETECTION` / `CallListenerConfig`): `[is_open, resume_seconds]` (`len >= 2`).
 pub fn parse_voice_detection(value: &[u8]) -> Option<VoiceDetectionMode> {
     if value.len() < 2 {
         return None;
     }
-    let is_open = value[0] == 1;
-    let seconds = value[1];
-    VoiceDetectionMode::from_wire(is_open, seconds)
+    match value[0] {
+        0 => Some(VoiceDetectionMode::Off),
+        1 => VoiceDetectionMode::from_wire(true, value[1]),
+        _ => None,
+    }
 }
 
 /// Encodes `0x0028` (`DEVICE_TIME` / `DeviceConfigTime`): 4-byte big-endian Unix timestamp.
@@ -1099,10 +1098,21 @@ mod tests {
     #[test]
     fn custom_eq_reset_payload_and_noise_level_length() {
         assert_eq!(RESET_CUSTOM_EQ_VALUE, [0x04, 0x01, 0x01, 0x01]);
-        assert_eq!(parse_noise_level(&[0x01]), None);
+        assert_eq!(parse_noise_level(&[]), None);
+        assert_eq!(parse_noise_level(&[0x00]), Some((NoiseMode::Off, None)));
         assert_eq!(
             parse_noise_level(&[0x01, 0x02]),
             Some((NoiseMode::Anc, Some(2)))
+        );
+        assert_eq!(parse_voice_detection(&[0x00]), None);
+        assert_eq!(
+            parse_voice_detection(&[0x00, 0x00]),
+            Some(VoiceDetectionMode::Off)
+        );
+        assert_eq!(parse_voice_detection(&[0x01]), None);
+        assert_eq!(
+            parse_voice_detection(&[0x01, 10]),
+            VoiceDetectionMode::from_wire(true, 10)
         );
     }
 

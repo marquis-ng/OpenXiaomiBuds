@@ -1,6 +1,6 @@
 //! Passive BLE Xiaomi Fast Connect advertisement parsers:
 //! - AD type `0x16` Service Data (`0xFD2D`, `[0x2D, 0xFD]` prefix).
-//! - AD type `0xFF` Manufacturer Specific Data (`[0xFF, 0xFF, 0x16|0x17, 0x01]` prefix,
+//! - AD type `0xFF` Manufacturer Specific Data (`[cid_hi, cid_lo, 0x16|0x17, 0x01]` prefix,
 //!   continuously broadcast by P76 and newer `MiWear` earbuds while out of the case).
 
 use crate::ProtocolError;
@@ -13,7 +13,7 @@ pub struct FastConnectAdvert {
     pub flags: u8,
     pub paired: bool,
     pub tx_power: u8,
-    /// Battery snapshot (`charging` is `None` for `0xFD2D`, or `Some(bool)` for `0xFF` adverts).
+    /// Battery snapshot (`0xFD2D`: `charging` is `Some(true)` when bit 7 is set, else `None`).
     pub battery: BatterySnapshot,
     pub sequence: u8,
     /// Authoritative 16-bit extended vendor ID when present (e.g., `0x2717` for P76; `0` in `0xFF`).
@@ -67,10 +67,10 @@ impl FastConnectAdvert {
     }
 
     /// Parses raw AD type `0xFF` Manufacturer Specific Data bytes beginning with
-    /// `[0xFF, 0xFF, 0x16|0x17, 0x01]` (26-byte payload emitted by `miwear_ble_update_ble_adv_data`).
+    /// `[cid_hi, cid_lo, 0x16|0x17, 0x01]` (26-byte payload emitted by `miwear_ble_update_ble_adv_data`).
     ///
     /// Layout (after the AD length and `0xFF` type header):
-    /// - `[0..2]`: `0xFF, 0xFF` (company ID)
+    /// - `[0..2]`: company ID (any value except big-endian `0x038F`, i.e. `[0x03, 0x8F]`)
     /// - `[2..4]`: `0x16` or `0x17` (`MiWear` Fast Connect V3 marker) + `0x01` (record type)
     /// - `[5]`: `minorId` bits `1..=3` and EDR MAC slot selector bit `0` (`0` = `[13..19]`, `1` = `[20..26]`)
     /// - `[6]`: primary TWS/case/EDR status flags (`0x80` master2slave, `0x04` edrConnected, `0x02` boxStatus)
@@ -86,11 +86,10 @@ impl FastConnectAdvert {
                 actual: section.len(),
             });
         }
-        if section[0] != 0xFF
-            || section[1] != 0xFF
-            || !matches!(section[2], 0x16 | 0x17)
-            || section[3] != 0x01
-        {
+        // APK `ParseScanData.parseBleScanMsg` uses big-endian `CHexConver.bytesToInt(b0, b1)`
+        // and rejects `0x038F` (wire bytes `[0x03, 0x8F]`).
+        let company_id = u16::from_be_bytes([section[0], section[1]]);
+        if company_id == 0x038F || !matches!(section[2], 0x16 | 0x17) || section[3] != 0x01 {
             return Err(ProtocolError::InvalidAdvertisement);
         }
 
@@ -214,8 +213,26 @@ mod tests {
     fn rejects_short_or_wrong_manufacturer_data() {
         assert!(FastConnectAdvert::parse_manufacturer_data(&[0xFF; 10]).is_err());
         let mut wrong = [0u8; 26];
-        wrong[0] = 0x8F;
-        wrong[1] = 0x03;
+        wrong[0] = 0x03;
+        wrong[1] = 0x8F;
+        wrong[2] = 0x16;
+        wrong[3] = 0x01;
         assert!(FastConnectAdvert::parse_manufacturer_data(&wrong).is_err());
+    }
+
+    #[test]
+    fn accepts_non_ffff_company_id_manufacturer_data() {
+        let mut raw = [0u8; 26];
+        raw[0] = 0x8F;
+        raw[1] = 0x03; // big-endian 0x8F03 != 0x038F, accepted by APK 27-byte branch
+        raw[2] = 0x17;
+        raw[3] = 0x01;
+        raw[7] = 80;
+        raw[8] = 90;
+        raw[9] = 100;
+        let adv = FastConnectAdvert::parse_manufacturer_data(&raw).unwrap();
+        assert_eq!(adv.battery.right.percent, Some(80));
+        assert_eq!(adv.battery.left.percent, Some(90));
+        assert_eq!(adv.battery.case.percent, Some(100));
     }
 }

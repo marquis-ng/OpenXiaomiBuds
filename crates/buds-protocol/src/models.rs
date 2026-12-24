@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct BatteryCell {
     /// Percentage `0..=100`, or `None` when absent/unknown (`0xFF` or `> 100`).
     pub percent: Option<u8>,
-    /// Charging bit (populated from authenticated RCSP battery arrays and `0xFF` passive adverts; `None` for `0xFD2D`).
+    /// Charging bit (RCSP/`0xFF`: `Some(bool)`; `0xFD2D`: `Some(true)` when bit 7 is set, else `None`).
     pub charging: Option<bool>,
 }
 
@@ -30,12 +30,18 @@ impl BatteryCell {
     }
 
     /// Decodes a passive `0xFD2D` BLE advertisement battery byte.
-    /// Charging state is intentionally NOT inferred from advertisements.
+    /// When bit 7 (`0x80`) is set and bits `0..=6` are `<= 100`, reports `charging: Some(true)`
+    /// so low-battery notifications do not fire for charging buds/cases; otherwise `charging` is `None`.
     pub fn from_advert_byte(byte: u8) -> Self {
         if byte <= 100 {
             Self {
                 percent: Some(byte),
                 charging: None,
+            }
+        } else if (byte & 0x80) != 0 && (byte & 0x7F) <= 100 {
+            Self {
+                percent: Some(byte & 0x7F),
+                charging: Some(true),
             }
         } else {
             Self::default()
@@ -122,6 +128,15 @@ pub struct FirmwareVersion {
 }
 
 impl FirmwareVersion {
+    pub const fn new(major: u8, minor: u8, patch: u8, build: u8) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            build,
+        }
+    }
+
     pub fn from_nibbles(bytes: [u8; 2]) -> Self {
         Self {
             major: (bytes[0] >> 4) & 0x0F,
@@ -1065,5 +1080,36 @@ mod tests {
         assert!(with_ht.head_tracking_enabled());
         assert_eq!(SpatialAudioMode::from_u8(0), Some(SpatialAudioMode::Xiaomi));
         assert_eq!(SpatialAudioMode::from_u8(1), Some(SpatialAudioMode::Dolby));
+    }
+
+    #[test]
+    fn from_advert_byte_decodes_bit7_charging() {
+        assert_eq!(
+            BatteryCell::from_advert_byte(85),
+            BatteryCell {
+                percent: Some(85),
+                charging: None
+            }
+        );
+        assert_eq!(
+            BatteryCell::from_advert_byte(0x80 | 0x55),
+            BatteryCell {
+                percent: Some(85),
+                charging: Some(true)
+            }
+        );
+        assert_eq!(
+            BatteryCell::from_advert_byte(0x80),
+            BatteryCell {
+                percent: Some(0),
+                charging: Some(true)
+            }
+        );
+        assert_eq!(BatteryCell::from_advert_byte(0xFF), BatteryCell::default());
+        assert_eq!(BatteryCell::from_advert_byte(101), BatteryCell::default());
+        assert_eq!(
+            BatteryCell::from_advert_byte(0x80 | 0x65),
+            BatteryCell::default()
+        );
     }
 }

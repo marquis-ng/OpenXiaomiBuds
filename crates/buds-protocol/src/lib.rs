@@ -4,7 +4,7 @@
 //! - [`cipher`]: 8-round authentication transform `T(R)`.
 //! - [`auth`]: BLE raw (unframed) and SPP (`0x50`/`0x51`) mutual authentication state machines.
 //! - [`frame`]: RCSP (`FE DC BA | flags | opcode | len | payload | EF`) framing and stream reassembly.
-//! - [`tlv`]: Distinct Device-Config (2-byte type), Target-Info (1-byte type), and Run-Info TLV codecs.
+//! - [`tlv`]: Device-Config (2-byte type) and short (1-byte type) TLV codecs.
 //! - [`advert`]: Passive BLE `0xFD2D` and `0xFF` Fast Connect advertisement parsers.
 //! - [`catalog`]: Xiaomi cloud product catalog (`product/get_product_list`) schema and capability overlay.
 //! - [`models`]: Domain models for battery, noise control, EQ, spatial audio, gestures, and device info.
@@ -90,6 +90,6 @@ pub enum ProtocolError {
         detail: &'static str,
     },
 
-    #[error("invalid 0xFD2D advertisement payload")]
+    #[error("invalid BLE advertisement payload")]
     InvalidAdvertisement,
 }

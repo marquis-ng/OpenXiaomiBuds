@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::config_id;
 use crate::models::{
     AncDepthControl, EqPreset, FirmwareVersion, FitTestKind, GestureType, SoundScene,
-    anc_level_label, transparency_level_label,
+    SpatialAudioMode, anc_level_label, transparency_level_label,
 };
 
 /// Outer response envelope (`BaseResult<ProductListResp>`).
@@ -90,10 +90,38 @@ pub struct DeviceStaticImg {
     pub icon_url: String,
 }
 
+/// Wear-status requirement for changing ANC/Transparency mode on a device model.
+/// Matches APK `NoiseReductionVM.noWearSettingNoise` / `oneEarSettingNoise`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseWearRequirement {
+    /// Device allows changing ANC/Transparency without wearing any earbud (`ancWearType == 1` or `N76`/`N76G`/`K73`/`K75`).
+    None,
+    /// Device allows changing ANC/Transparency with at least one earbud worn (`ancWearType == 2` or `M75A`/`N77`/`N77Ip`/`L71+OTA4`).
+    OneEar,
+    /// Standard behavior: ANC requires both earbuds worn; Transparency requires at least one worn.
+    BothEars,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct GestureActionExtra {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     click_action: Vec<u8>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    noise_ctrl: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct NoiseOtaEntry {
+    #[serde(
+        default,
+        rename = "fw_version",
+        alias = "fwVersion",
+        alias = "earPhoneVersion",
+        deserialize_with = "deserialize_null_default"
+    )]
+    fw_version: String,
+    #[serde(default, rename = "gears", alias = "otaLevels", alias = "tws_gear")]
+    tws_gear: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -104,6 +132,33 @@ struct NoiseExtra {
     auto: Option<serde_json::Value>,
     #[serde(default)]
     tws_gear: Option<Vec<u8>>,
+    #[serde(
+        default,
+        rename = "ota_tws_gear",
+        alias = "otaList",
+        deserialize_with = "deserialize_null_default"
+    )]
+    ota_list: Vec<NoiseOtaEntry>,
+    #[serde(default, rename = "anc_wear_type", alias = "ancWearType")]
+    anc_wear_type: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SpatialAudioExtra {
+    #[serde(default, rename = "isNotSupportAptxAdaptive96k")]
+    is_not_support_aptx_adaptive_96k: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AudioModeExtra {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    mode: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct FwVerExtra {
+    #[serde(default, rename = "fwVer", alias = "fw_version")]
+    fw_ver: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -292,9 +347,9 @@ impl CloudDeviceInfo {
                 && let Some(raw) = f.extra_data.as_deref()
                 && !raw.trim().is_empty()
             {
-                saw_extra = true;
                 let repaired = raw.replace('\u{FF0C}', ",");
                 if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired) {
+                    saw_extra = true;
                     let auto_truthy = parsed.auto.as_ref().is_some_and(|v| match v {
                         serde_json::Value::Bool(b) => *b,
                         serde_json::Value::Number(n) => n.as_u64() == Some(1),
@@ -355,30 +410,59 @@ impl CloudDeviceInfo {
         Some(Some(AncDepthControl::Discrete(discrete)))
     }
 
-    /// Resolves transparency mode options from cloud `tws_gear` on `func_id` `1004`/`1005`.
+    /// Resolves transparency mode options from cloud `otaList` / `tws_gear` on `func_id` `1004`/`1005`.
     pub fn transparency_levels(&self) -> Option<Vec<(u8, String)>> {
+        self.transparency_levels_for_fw(None)
+    }
+
+    /// Firmware-aware variant matching APK `NoiseReductionVM.getTransGears(NoiseExtra)` (`ota_tws_gear` before `tws_gear`).
+    pub fn transparency_levels_for_fw(
+        &self,
+        fw_version: Option<FirmwareVersion>,
+    ) -> Option<Vec<(u8, String)>> {
         for f in &self.func_list {
             if matches!(f.func_id, 1004 | 1005)
                 && let Some(raw) = f.extra_data.as_deref()
             {
                 let repaired = raw.replace('\u{FF0C}', ",");
-                if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired)
-                    && let Some(gears) = parsed.tws_gear
-                    && !gears.is_empty()
-                {
-                    return Some(
-                        gears
-                            .into_iter()
-                            .map(|wire| (wire, transparency_level_label(wire)))
-                            .collect(),
-                    );
+                if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired) {
+                    if let Some(fw) = fw_version {
+                        // APK `NoiseReductionVM.getTransGears` takes the last matching entry unconditionally.
+                        let mut matched_entry: Option<Option<&[u8]>> = None;
+                        for ota in &parsed.ota_list {
+                            if let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version)
+                                && fw >= req
+                            {
+                                matched_entry = Some(ota.tws_gear.as_deref());
+                            }
+                        }
+                        if let Some(maybe_gears) = matched_entry {
+                            return maybe_gears.filter(|g| !g.is_empty()).map(|gears| {
+                                gears
+                                    .iter()
+                                    .copied()
+                                    .map(|wire| (wire, transparency_level_label(wire)))
+                                    .collect()
+                            });
+                        }
+                    }
+                    if let Some(gears) = parsed.tws_gear
+                        && !gears.is_empty()
+                    {
+                        return Some(
+                            gears
+                                .into_iter()
+                                .map(|wire| (wire, transparency_level_label(wire)))
+                                .collect(),
+                        );
+                    }
                 }
             }
         }
         None
     }
 
-    /// Resolves EQ presets declared in `func_id` `2016`/`2006` `extra_data`, applying any
+    /// Resolves EQ presets declared in `func_id` `2006`/`2016` `extra_data`, applying any
     /// qualifying `ota_sound_effect` override for `fw_version`.
     fn base_sound_effect_presets(
         parsed: &SoundEffectExtra,
@@ -406,7 +490,9 @@ impl CloudDeviceInfo {
     }
 
     pub fn eq_presets(&self, fw_version: Option<FirmwareVersion>) -> Option<Vec<EqPreset>> {
-        for fid in [2016u32, 2006] {
+        // APK `SoundEffectVM.requestSupportiveSoundEffects` checks `2006` first; if it has valid
+        // extraInfo, `2016` and `ota_sound_effect` are skipped.
+        for fid in [2006u32, 2016] {
             for raw in self
                 .func_list
                 .iter()
@@ -420,7 +506,7 @@ impl CloudDeviceInfo {
 
                 let mut selected_presets: Option<Vec<EqPreset>> = None;
                 if let Some(fw) = fw_version {
-                    let mut best_fw: Option<FirmwareVersion> = None;
+                    // APK picks the last matching `ota_sound_effect` entry in array order (`fw >= req`).
                     for ota in &parsed.ota_sound_effect {
                         let presets: Vec<EqPreset> = ota
                             .effects
@@ -434,12 +520,7 @@ impl CloudDeviceInfo {
                         let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version) else {
                             continue;
                         };
-                        let better = match best_fw {
-                            Some(prev) => fw >= req && req >= prev,
-                            None => fw >= req,
-                        };
-                        if better {
-                            best_fw = Some(req);
+                        if fw >= req {
                             selected_presets = Some(presets);
                         }
                     }
@@ -541,15 +622,30 @@ impl CloudDeviceInfo {
                         || self.ota_enables_personalized_eq()
                 }
             }
-            config_id::NOTIFICATION_SOUND => self.has_function(2007),
+            config_id::GESTURE_REMAP => [
+                4001u32, 4002, 4003, 4004, 4005, 4006, 4011, 4012, 4013, 4014, 4018,
+            ]
+            .into_iter()
+            .any(|fid| self.has_function(fid)),
+            config_id::GESTURE_NOISE_CYCLE => self.supports_gesture_noise_cycle(),
+            config_id::NOTIFICATION_SOUND => {
+                // APK `SpatialAudioActivity.initView()` requires `has(2007)` and, on L71,
+                // `fw >= 2.5.6.4` (`isL71Ota4`); allow when `fw_version` is unknown yet so
+                // initial probing does not skip `0x003A`.
+                self.has_function(2007)
+                    && (!self.spatial_blocks_eq()
+                        || fw_version.is_none_or(|fw| fw >= FirmwareVersion::new(2, 5, 6, 4)))
+            }
             config_id::ADAPTIVE_SENSE => self.has_function(2008),
             config_id::SCENE_RENDERING => self.has_function(2009),
             config_id::ADAPTIVE_VOLUME => self.has_function(2017),
             config_id::ENHANCED_SOUND => self.has_function(2019),
-            config_id::DOLBY_AUDIO_SPATIAL_MODE | config_id::DOLBY_AUDIO_IS_SUPPORTED => {
-                self.has_function(2020)
+            config_id::DOLBY_AUDIO_SPATIAL_MODE => self.spatial_audio_modes().len() > 1,
+            // APK `DolbyAudioUtils.isSendDolby`: P76 (`0x2717` / `0x50E3 | 0x50E5`) only.
+            config_id::DOLBY_AUDIO_IS_SUPPORTED => {
+                self.vid_u16() == Some(0x2717) && matches!(self.pid_u16(), Some(0x50E3 | 0x50E5))
             }
-            config_id::NOTIFICATION_VOLUME => self.has_function(2021),
+            config_id::NOTIFICATION_VOLUME => self.supports_notification_volume(fw_version),
             config_id::VOICE_DETECTION => self.has_function(3001),
             config_id::DUAL_CONNECTION => self.has_function(3004),
             config_id::AUTO_ANSWER_PHONE => self.has_function(3008),
@@ -562,7 +658,7 @@ impl CloudDeviceInfo {
     }
 
     fn ota_enables_personalized_eq(&self) -> bool {
-        for fid in [2016u32, 2006] {
+        for fid in [2006u32, 2016] {
             for raw in self
                 .func_list
                 .iter()
@@ -590,8 +686,8 @@ impl CloudDeviceInfo {
                         }
                     }
                 }
-                // Match `eq_presets()` precedence: once a usable 2016/2006 entry is found,
-                // do not fall through to a lower-precedence 2006 entry.
+                // Match `eq_presets()` precedence: once a usable 2006/2016 entry is found,
+                // do not fall through to a lower-precedence 2016 entry.
                 if has_any_valid_ota || Self::base_sound_effect_presets(&parsed, None).is_some() {
                     return false;
                 }
@@ -600,12 +696,185 @@ impl CloudDeviceInfo {
         false
     }
 
+    /// Returns supported spatial audio modes from `func_id 2020` `extra_data.mode`.
+    /// Matches APK `SpatialAudioVM.isShowAudioMode()`.
+    pub fn spatial_audio_modes(&self) -> Vec<SpatialAudioMode> {
+        for raw in self
+            .func_list
+            .iter()
+            .filter(|f| f.func_id == 2020)
+            .filter_map(|f| f.extra_data.as_deref())
+        {
+            let repaired = raw.replace('\u{FF0C}', ",");
+            if let Ok(parsed) = serde_json::from_str::<AudioModeExtra>(&repaired)
+                && !parsed.mode.is_empty()
+            {
+                let modes: Vec<SpatialAudioMode> = parsed
+                    .mode
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        0 => Some(SpatialAudioMode::Xiaomi),
+                        1 => Some(SpatialAudioMode::Dolby),
+                        _ => None,
+                    })
+                    .collect();
+                if !modes.is_empty() {
+                    return modes;
+                }
+            }
+        }
+        // APK `SpatialAudioVM.isShowAudioMode`: missing/invalid `extra_data` returns empty (`false`).
+        Vec::new()
+    }
+
+    /// Matches APK `FunctionVersionUtilKt.isShowByVersion(2021)` (`fwVer` in `extra_data`).
+    /// When `fw_version` is `None` (initial probe before `FIRMWARE_VERSIONS` is read), allows
+    /// probing `0x00A1` as long as `func_id 2021` is present and `fwVer` (if any) is valid.
+    fn supports_notification_volume(&self, fw_version: Option<FirmwareVersion>) -> bool {
+        for f in self.func_list.iter().filter(|f| f.func_id == 2021) {
+            let Some(raw) = f
+                .extra_data
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return true;
+            };
+            let repaired = raw.replace('\u{FF0C}', ",");
+            let Ok(parsed) = serde_json::from_str::<FwVerExtra>(&repaired) else {
+                continue;
+            };
+            match parsed.fw_ver.as_deref().map(str::trim) {
+                None | Some("") => return true,
+                Some(req_str) => {
+                    let Some(req) = FirmwareVersion::parse_dotted(req_str) else {
+                        return false;
+                    };
+                    return fw_version.is_none_or(|fw| fw >= req);
+                }
+            }
+        }
+        false
+    }
+
+    /// Matches APK `GestureControlLongPressViewModel.hasShowNoiseSelectUi` (`4003` `noise_ctrl.len() > 2`).
+    fn supports_gesture_noise_cycle(&self) -> bool {
+        for raw in self
+            .func_list
+            .iter()
+            .filter(|f| f.func_id == 4003)
+            .filter_map(|f| f.extra_data.as_deref())
+        {
+            let repaired = raw.replace('\u{FF0C}', ",");
+            if let Ok(parsed) = serde_json::from_str::<GestureActionExtra>(&repaired) {
+                return parsed.noise_ctrl.len() > 2;
+            }
+        }
+        false
+    }
+
+    /// Matches APK `DeviceVidPidTypeUtilsKt.isL71` (Xiaomi Buds 4 Pro: `0x2717` / `0x5035|0x503B`).
+    /// Per APK `SoundEffectActivity$initListener$5`, only L71 disables EQ when Spatial Audio is on.
+    pub fn spatial_blocks_eq(&self) -> bool {
+        self.vid_u16() == Some(0x2717) && matches!(self.pid_u16(), Some(0x5035 | 0x503B))
+    }
+
+    /// Matches APK `SpatialAudioVM.isNotSupport96K()`:
+    /// `isN75() || isO71() || func_id_2002.extra_data.isNotSupportAptxAdaptive96k == true`.
+    pub fn spatial_blocked_by_96k(&self) -> bool {
+        if self.vid_u16() == Some(0x2717)
+            && matches!(
+                self.pid_u16(),
+                Some(0x5081 | 0x5082 | 0x50AB | 0x50AC | 0x50AD | 0x50B4)
+            )
+        {
+            return true;
+        }
+        for raw in self
+            .func_list
+            .iter()
+            .filter(|f| f.func_id == 2002)
+            .filter_map(|f| f.extra_data.as_deref())
+        {
+            let repaired = raw.replace('\u{FF0C}', ",");
+            if let Ok(parsed) = serde_json::from_str::<SpatialAudioExtra>(&repaired)
+                && parsed.is_not_support_aptx_adaptive_96k == Some(true)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Matches APK `NoiseReductionVM.noWearSettingNoise` / `oneEarSettingNoise`.
+    pub fn noise_wear_requirement(
+        &self,
+        fw_version: Option<FirmwareVersion>,
+    ) -> NoiseWearRequirement {
+        let vid = self.vid_u16();
+        let pid = self.pid_u16();
+        let mut anc_wear_type: Option<u8> = None;
+        for raw in self
+            .func_list
+            .iter()
+            .filter(|f| matches!(f.func_id, 1001..=1005))
+            .filter_map(|f| f.extra_data.as_deref())
+        {
+            let repaired = raw.replace('\u{FF0C}', ",");
+            if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired)
+                && let Some(wt) = parsed.anc_wear_type
+            {
+                anc_wear_type = Some(wt);
+                break;
+            }
+        }
+        // noWearSettingNoise: N76 (506C/506D), N76G (506F), K73 (5025/502D), K75 (5026/502B), or ancWearType == 1
+        if anc_wear_type == Some(1)
+            || (vid == Some(0x2717)
+                && matches!(
+                    pid,
+                    Some(0x506C | 0x506D | 0x506F | 0x5025 | 0x502D | 0x5026 | 0x502B)
+                ))
+        {
+            return NoiseWearRequirement::None;
+        }
+        // oneEarSettingNoise: M75A (5044/5045), N77 (506A/5075/5087), N77Ip (506B), L71+OTA4 (fw >= 2.5.6.4), or ancWearType == 2
+        let is_l71_ota4 = self.spatial_blocks_eq()
+            && fw_version.is_some_and(|fw| fw >= FirmwareVersion::new(2, 5, 6, 4));
+        if anc_wear_type == Some(2)
+            || is_l71_ota4
+            || (vid == Some(0x2717)
+                && matches!(
+                    pid,
+                    Some(0x5044 | 0x5045 | 0x506A | 0x506B | 0x5075 | 0x5087)
+                ))
+        {
+            return NoiseWearRequirement::OneEar;
+        }
+        NoiseWearRequirement::BothEars
+    }
+
+    /// Matches APK `NoiseReductionVM.isAutoNoiseForOldStyle()` (`L76`, `L77`, `K73`, `K73a`, `L77s`):
+    /// toggles Adaptive ANC via `0x0B` level `3` (on) / `2` (off) instead of `0x0025`.
+    pub fn uses_legacy_adaptive_anc(&self) -> bool {
+        matches!(
+            (self.vid_u16(), self.pid_u16()),
+            (Some(0x5A4D), Some(0xEA0E..=0xEA10))
+                | (
+                    Some(0x2717),
+                    Some(0x5034 | 0x5037 | 0x5038 | 0x505D | 0x5025 | 0x502D)
+                )
+        )
+    }
+
     /// Returns the cloud-declared `click_action` codes for `gesture` if present in `func_list`.
+    /// Bone-conduction MFB IDs per APK `GestureBoneConductionVM`:
+    /// `4018` = Single-tap, `4012` = Double-tap, `4013` = Triple-tap, `4014` = Long-press.
     pub fn gesture_allowed_actions(&self, gesture: GestureType) -> Option<Vec<u8>> {
         let func_ids: &[u32] = match gesture {
-            GestureType::SingleTap => &[4006, 4012],
-            GestureType::DoubleTap => &[4001, 4004, 4013],
-            GestureType::TripleTap => &[4002, 4005, 4018],
+            GestureType::SingleTap => &[4006, 4018],
+            GestureType::DoubleTap => &[4001, 4004, 4012],
+            GestureType::TripleTap => &[4002, 4005, 4013],
             GestureType::LongPress => &[4003, 4014],
             GestureType::Swipe => &[4011],
         };
@@ -668,7 +937,7 @@ mod tests {
                             { "func_id": 1009, "group_id": 1 },
                             { "func_id": 2002, "group_id": 4 },
                             { "func_id": 2020, "group_id": 4 },
-                            { "func_id": 2021, "group_id": 4 },
+                            { "func_id": 2021, "group_id": 4, "extra_data": "{}" },
                             { "func_id": 3004, "group_id": 3 },
                             { "func_id": 4003, "group_id": 2, "extra_data": "{\"click_action\":[6,0,8]}" }
                         ],
@@ -922,6 +1191,12 @@ mod tests {
         )
         .unwrap();
         assert!(auto_obj_dev.supports_auto_noise());
+
+        let malformed_extra_dev: CloudDeviceInfo = serde_json::from_str(
+            r#"{"name":"BadExtra","func_list":[{"func_id":1003,"extra_data":"{not-valid-json"}]}"#,
+        )
+        .unwrap();
+        assert!(malformed_extra_dev.supports_auto_noise());
     }
 
     #[test]
@@ -969,5 +1244,227 @@ mod tests {
         };
         let scenes = info.supported_scenes().unwrap();
         assert_eq!(scenes, vec![SoundScene::Standard, SoundScene::Music]);
+    }
+
+    #[test]
+    fn bone_conduction_gesture_func_ids_match_apk() {
+        let dev = CloudDeviceInfo {
+            vid: "2717".to_string(),
+            pid: "50f0".to_string(),
+            func_list: vec![
+                DeviceFunction {
+                    func_id: 4018,
+                    group_id: 0,
+                    extra_data: Some(r#"{"click_action":[1]}"#.to_string()),
+                },
+                DeviceFunction {
+                    func_id: 4012,
+                    group_id: 0,
+                    extra_data: Some(r#"{"click_action":[2]}"#.to_string()),
+                },
+                DeviceFunction {
+                    func_id: 4013,
+                    group_id: 0,
+                    extra_data: Some(r#"{"click_action":[3]}"#.to_string()),
+                },
+                DeviceFunction {
+                    func_id: 4014,
+                    group_id: 0,
+                    extra_data: Some(r#"{"click_action":[4]}"#.to_string()),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            dev.gesture_allowed_actions(GestureType::SingleTap),
+            Some(vec![1])
+        );
+        assert_eq!(
+            dev.gesture_allowed_actions(GestureType::DoubleTap),
+            Some(vec![2])
+        );
+        assert_eq!(
+            dev.gesture_allowed_actions(GestureType::TripleTap),
+            Some(vec![3])
+        );
+        assert_eq!(
+            dev.gesture_allowed_actions(GestureType::LongPress),
+            Some(vec![4])
+        );
+    }
+
+    #[test]
+    fn model_capabilities_spatial_eq_96k_and_wear_match_apk() {
+        let l71 = CloudDeviceInfo {
+            vid: "2717".to_string(),
+            pid: "503b".to_string(),
+            ..Default::default()
+        };
+        assert!(l71.spatial_blocks_eq());
+        assert!(!l71.spatial_blocked_by_96k());
+        assert_eq!(
+            l71.noise_wear_requirement(Some(FirmwareVersion::new(2, 5, 6, 4))),
+            NoiseWearRequirement::OneEar
+        );
+        assert_eq!(
+            l71.noise_wear_requirement(Some(FirmwareVersion::new(2, 5, 6, 3))),
+            NoiseWearRequirement::BothEars
+        );
+
+        let n75 = CloudDeviceInfo {
+            vid: "2717".to_string(),
+            pid: "5082".to_string(),
+            ..Default::default()
+        };
+        assert!(!n75.spatial_blocks_eq());
+        assert!(n75.spatial_blocked_by_96k());
+
+        let n76 = CloudDeviceInfo {
+            vid: "2717".to_string(),
+            pid: "506d".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(n76.noise_wear_requirement(None), NoiseWearRequirement::None);
+
+        let l77 = CloudDeviceInfo {
+            vid: "2717".to_string(),
+            pid: "5034".to_string(),
+            ..Default::default()
+        };
+        assert!(l77.uses_legacy_adaptive_anc());
+    }
+
+    #[test]
+    fn catalog_apk_schema_and_gating_parity() {
+        // anc_wear_type + ota_tws_gear / gears + 2006-over-2016 + 2020 + 2021 + 2007 + 4003
+        let json = r#"{
+            "product_id": "2717:509e",
+            "product_name": "Test Buds",
+            "func_list": [
+                {
+                    "func_id": 1004,
+                    "extra_data": "{\"anc_wear_type\":1,\"tws_gear\":[0,1],\"ota_tws_gear\":[{\"fw_version\":\"2.0.0.0\",\"gears\":[0,1,2]}]}"
+                },
+                {
+                    "func_id": 2002,
+                    "extra_data": "{\"isNotSupportAptxAdaptive96k\":true}"
+                },
+                {
+                    "func_id": 2006,
+                    "extra_data": "{\"sound_effect\":[0,1],\"ota_sound_effect\":[{\"fw_version\":\"1.0.0.0\",\"effects\":[0,2]},{\"fw_version\":\"2.0.0.0\",\"effects\":[0,4,10]}]}"
+                },
+                {
+                    "func_id": 2016,
+                    "extra_data": "{\"sound_effect\":[14,15]}"
+                },
+                {
+                    "func_id": 2007,
+                    "extra_data": ""
+                },
+                {
+                    "func_id": 2020,
+                    "extra_data": "{\"mode\":[0,1]}"
+                },
+                {
+                    "func_id": 2021,
+                    "extra_data": "{\"fwVer\":\"2.1.0.0\"}"
+                },
+                {
+                    "func_id": 4003,
+                    "extra_data": "{\"noise_ctrl\":[1,3]}"
+                }
+            ]
+        }"#;
+        let dev: CloudDeviceInfo = serde_json::from_str(json).unwrap();
+        // anc_wear_type == 1 -> NoiseWearRequirement::None
+        assert_eq!(dev.noise_wear_requirement(None), NoiseWearRequirement::None);
+        // ota_tws_gear / gears override for fw >= 2.0.0.0
+        assert_eq!(
+            dev.transparency_levels_for_fw(Some(FirmwareVersion::new(1, 0, 0, 0)))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            dev.transparency_levels_for_fw(Some(FirmwareVersion::new(2, 0, 0, 0)))
+                .unwrap()
+                .len(),
+            3
+        );
+        // 2006 takes precedence over 2016, and last matching ota_sound_effect wins
+        let presets = dev.eq_presets(Some(FirmwareVersion::new(2, 5, 0, 0)));
+        assert_eq!(
+            presets,
+            Some(vec![
+                EqPreset::Balanced,
+                EqPreset::Pop,
+                EqPreset::Personalized
+            ])
+        );
+        // 2002 isNotSupportAptxAdaptive96k
+        assert!(dev.spatial_blocked_by_96k());
+        // 2007 requires fw >= 2.5.6.4 on L71 only; non-L71 models are not gated by L71's OTA4 version
+        assert_eq!(
+            dev.allows_config_for_fw(
+                config_id::NOTIFICATION_SOUND,
+                Some(FirmwareVersion::new(2, 5, 6, 3))
+            ),
+            Some(true)
+        );
+        let mut l71_2007 = dev.clone();
+        l71_2007.vid = "2717".to_string();
+        l71_2007.pid = "503b".to_string();
+        assert_eq!(
+            l71_2007.allows_config_for_fw(
+                config_id::NOTIFICATION_SOUND,
+                Some(FirmwareVersion::new(2, 5, 6, 3))
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            l71_2007.allows_config_for_fw(
+                config_id::NOTIFICATION_SOUND,
+                Some(FirmwareVersion::new(2, 5, 6, 4))
+            ),
+            Some(true)
+        );
+        // 2020 mode.len() > 1
+        assert_eq!(
+            dev.spatial_audio_modes(),
+            vec![SpatialAudioMode::Xiaomi, SpatialAudioMode::Dolby]
+        );
+        assert_eq!(
+            dev.allows_config(config_id::DOLBY_AUDIO_SPATIAL_MODE),
+            Some(true)
+        );
+        // 0x0076 is P76-only
+        assert_eq!(
+            dev.allows_config(config_id::DOLBY_AUDIO_IS_SUPPORTED),
+            Some(false)
+        );
+        // 2021 fwVer gate: true when fw is None (so initial probe reads 0x00A1), false below 2.1.0.0, true at >= 2.1.0.0
+        assert_eq!(
+            dev.allows_config_for_fw(config_id::NOTIFICATION_VOLUME, None),
+            Some(true)
+        );
+        assert_eq!(
+            dev.allows_config_for_fw(
+                config_id::NOTIFICATION_VOLUME,
+                Some(FirmwareVersion::new(2, 0, 9, 9))
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            dev.allows_config_for_fw(
+                config_id::NOTIFICATION_VOLUME,
+                Some(FirmwareVersion::new(2, 1, 0, 0))
+            ),
+            Some(true)
+        );
+        // 4003 noise_ctrl len == 2 -> false (APK requires > 2)
+        assert_eq!(
+            dev.allows_config(config_id::GESTURE_NOISE_CYCLE),
+            Some(false)
+        );
     }
 }
