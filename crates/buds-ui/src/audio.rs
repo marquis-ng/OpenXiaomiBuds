@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -14,7 +14,10 @@ mod imp {
         waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
         waveOutWrite,
     };
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        WaitForSingleObject,
+    };
 
     static FIT_TEST_WAV: &[u8] = include_bytes!("../assets/fitness_detect.wav");
 
@@ -25,12 +28,16 @@ mod imp {
 
     struct AudioState {
         shutting_down: bool,
+        generation: u64,
+        pending_stop: Option<Arc<AtomicBool>>,
         active: Option<PlaybackHandle>,
     }
 
     /// Serializes fit-test playback start/stop across the UI and Tokio worker threads.
     static AUDIO_STATE: Mutex<AudioState> = Mutex::new(AudioState {
         shutting_down: false,
+        generation: 0,
+        pending_stop: None,
         active: None,
     });
 
@@ -143,11 +150,25 @@ mod imp {
         }
     }
 
-    const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+    const NUM_BUFFERS: usize = 4;
+    const CHUNK_MS: usize = 40;
+    const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
     #[allow(clippy::too_many_lines)]
-    fn run_waveout_loop(stop: &Arc<AtomicBool>) -> Result<(), u32> {
-        let wav = parse_pcm_wav(FIT_TEST_WAV).ok_or(1u32)?;
+    fn run_waveout_loop(
+        stop: &Arc<AtomicBool>,
+        start_tx: &mpsc::SyncSender<Result<(), u32>>,
+    ) -> Result<(), u32> {
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this audio thread.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+
+        let Some(wav) = parse_pcm_wav(FIT_TEST_WAV) else {
+            let _ = start_tx.send(Err(1));
+            return Err(1);
+        };
         let block_align = wav.channels * (wav.bits_per_sample / 8);
         let avg_bytes_per_sec = wav.sample_rate * u32::from(block_align);
         let format = WAVEFORMATEX {
@@ -161,8 +182,11 @@ mod imp {
         };
 
         // SAFETY: Auto-reset unnamed event with default security attributes.
-        let done_event =
-            EventGuard(unsafe { CreateEventW(None, false, false, None) }.map_err(|_| 1u32)?);
+        let Ok(raw_event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            let _ = start_tx.send(Err(1));
+            return Err(1);
+        };
+        let done_event = EventGuard(raw_event);
 
         let mut hwo = HWAVEOUT::default();
         // SAFETY: `hwo` and `format` are valid stack locals; `done_event.0` outlives `waveOutClose`.
@@ -177,23 +201,25 @@ mod imp {
             )
         };
         if open_err != 0 {
+            let _ = start_tx.send(Err(open_err));
             return Err(open_err);
         }
 
-        // Two 15 ms buffers keep stop latency ~30-45 ms while avoiding underruns and mid-sample pops.
-        let chunk_frames = ((wav.sample_rate as usize) * 15 / 1000).max(1);
+        // Four 40 ms buffers (160 ms queued, 120 ms headroom) prevent WinMM/WASAPI + Bluetooth A2DP
+        // underruns while keeping fade-out stop latency ~160-200 ms.
+        let chunk_frames = ((wav.sample_rate as usize) * CHUNK_MS / 1000).max(1);
         let chunk_bytes = chunk_frames * usize::from(block_align);
-        let mut buffers = [vec![0u8; chunk_bytes], vec![0u8; chunk_bytes]];
-        let mut headers = [WAVEHDR::default(), WAVEHDR::default()];
-        let mut prepared = [false, false];
-        let mut in_flight = [false, false];
+        let mut buffers: [Vec<u8>; NUM_BUFFERS] = std::array::from_fn(|_| vec![0u8; chunk_bytes]);
+        let mut headers = [WAVEHDR::default(); NUM_BUFFERS];
+        let mut prepared = [false; NUM_BUFFERS];
+        let mut in_flight = [false; NUM_BUFFERS];
         let mut cursor = 0usize;
 
         let hdr_size = u32::try_from(size_of::<WAVEHDR>()).unwrap_or(0);
         let buf_len_u32 = u32::try_from(chunk_bytes).unwrap_or(0);
 
         let mut failed_code: Option<u32> = None;
-        for idx in 0..2 {
+        for idx in 0..NUM_BUFFERS {
             headers[idx].lpData = windows_core::PSTR(buffers[idx].as_mut_ptr());
             headers[idx].dwBufferLength = buf_len_u32;
             // SAFETY: `headers[idx]` points to `buffers[idx]` which stays pinned in place until unprepared.
@@ -206,8 +232,8 @@ mod imp {
         }
 
         if failed_code.is_none() {
-            // Prime both buffers to start seamless playback.
-            for idx in 0..2 {
+            // Prime all buffers in FIFO order to start seamless playback.
+            for idx in 0..NUM_BUFFERS {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -222,6 +248,9 @@ mod imp {
             }
         }
 
+        let _ = start_tx.send(failed_code.map_or(Ok(()), Err));
+
+        let mut next_idx = 0usize;
         let mut fade_submitted = false;
         let mut silence_submitted = false;
         let mut stop_started_at: Option<Instant> = None;
@@ -235,15 +264,17 @@ mod imp {
                     break;
                 }
             }
-            for idx in 0..2 {
+            for _ in 0..NUM_BUFFERS {
+                let idx = next_idx;
                 // SAFETY: `headers[idx]` is a valid local `WAVEHDR`; volatile read observes
                 // `WHDR_DONE` written by the Windows audio driver after `WaitForSingleObject`.
                 let flags = unsafe { std::ptr::read_volatile(&raw const headers[idx].dwFlags) };
                 let done = !in_flight[idx] || (flags & WHDR_DONE) != 0;
                 if !done {
-                    continue;
+                    break;
                 }
                 in_flight[idx] = false;
+                next_idx = (next_idx + 1) % NUM_BUFFERS;
                 if !stopping {
                     fill_looping_pcm(wav.data, &mut cursor, &mut buffers[idx]);
                 } else if !fade_submitted {
@@ -265,7 +296,7 @@ mod imp {
                 in_flight[idx] = true;
             }
 
-            if stopping && silence_submitted && !in_flight[0] && !in_flight[1] {
+            if stopping && silence_submitted && in_flight.iter().all(|&f| !f) {
                 break;
             }
             // SAFETY: `done_event.0` is a valid auto-reset event signaled by `waveOut` on buffer completion.
@@ -280,7 +311,7 @@ mod imp {
                 let _ = waveOutReset(hwo);
             }
         }
-        for idx in 0..2 {
+        for idx in 0..NUM_BUFFERS {
             if prepared[idx] {
                 // SAFETY: All buffers are either finished or reset; unprepare before `buffers` drop.
                 unsafe {
@@ -298,45 +329,102 @@ mod imp {
 
     /// Starts asynchronous looping playback of the embedded ear-tip fit test audio cue.
     pub fn play_fit_test_cue() -> Result<(), u32> {
-        let prev = {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (prev, my_gen) = {
             let mut state = AUDIO_STATE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.shutting_down {
                 return Err(0);
             }
-            state.active.take()
+            state.generation = state.generation.wrapping_add(1);
+            if let Some(pending) = state.pending_stop.replace(Arc::clone(&stop)) {
+                pending.store(true, Ordering::Release);
+            }
+            (state.active.take(), state.generation)
         };
         if let Some(handle) = prev {
             handle.stop.store(true, Ordering::Release);
             let _ = handle.thread.join();
         }
 
-        let mut state = AUDIO_STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.shutting_down {
-            return Err(0);
-        }
-        let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let thread = thread::Builder::new()
+        let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), u32>>(1);
+        let Ok(thread) = thread::Builder::new()
             .name("buds-fit-test-audio".into())
             .spawn(move || {
-                if let Err(code) = run_waveout_loop(&stop_bg) {
+                if let Err(code) = run_waveout_loop(&stop_bg, &start_tx) {
                     tracing::warn!(code, "fit-test waveOut playback failed");
                 }
             })
-            .map_err(|_| 1u32)?;
-        state.active = Some(PlaybackHandle { stop, thread });
-        Ok(())
+        else {
+            let mut state = AUDIO_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation == my_gen {
+                state.pending_stop = None;
+            }
+            return Err(1);
+        };
+
+        match start_rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(())) => {
+                let mut state = AUDIO_STATE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.generation == my_gen {
+                    state.pending_stop = None;
+                }
+                if state.shutting_down || state.generation != my_gen || stop.load(Ordering::Acquire)
+                {
+                    drop(state);
+                    stop.store(true, Ordering::Release);
+                    let _ = thread.join();
+                    return Err(0);
+                }
+                state.active = Some(PlaybackHandle { stop, thread });
+                Ok(())
+            }
+            Ok(Err(code)) => {
+                {
+                    let mut state = AUDIO_STATE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.generation == my_gen {
+                        state.pending_stop = None;
+                    }
+                }
+                let _ = thread.join();
+                Err(code)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                let mut state = AUDIO_STATE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.generation == my_gen {
+                    state.pending_stop = None;
+                }
+                if state.shutting_down || state.generation != my_gen || state.active.is_some() {
+                    drop(state);
+                    let _ = thread.join();
+                } else {
+                    state.active = Some(PlaybackHandle { stop, thread });
+                }
+                Err(1)
+            }
+        }
     }
 
-    /// Signals active fit-test playback to fade out smoothly (~15 ms) and stop.
+    /// Signals active fit-test playback to drain in-flight buffers, fade out, and stop (~160-200 ms).
     pub fn stop_playback() {
-        let state = AUDIO_STATE
+        let mut state = AUDIO_STATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(pending) = state.pending_stop.take() {
+            pending.store(true, Ordering::Release);
+        }
         if let Some(handle) = &state.active {
             handle.stop.store(true, Ordering::Release);
         }
@@ -349,6 +437,10 @@ mod imp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.shutting_down = true;
+            state.generation = state.generation.wrapping_add(1);
+            if let Some(pending) = state.pending_stop.take() {
+                pending.store(true, Ordering::Release);
+            }
             state.active.take()
         };
         if let Some(handle) = prev {
