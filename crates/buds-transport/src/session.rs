@@ -436,7 +436,13 @@ impl BudsSession {
         let mut auth = SppAuthMachine::new_with_seq(random_challenge()?, start_seq);
         let mut decoder = FrameDecoder::new();
         let first_frame = auth.start();
-        let first_encoded = first_frame.encode();
+        let first_encoded = match first_frame.try_encode() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                link.close();
+                return Err(TransportError::Protocol(err));
+            }
+        };
 
         if let Err(err) = link.write(&first_encoded) {
             link.close();
@@ -471,7 +477,13 @@ impl BudsSession {
                     while let Some(frame) = frame_iter.next() {
                         match auth.on_frame(&frame) {
                             Ok(SppAuthAction::SendFrame(reply)) => {
-                                let encoded = reply.encode();
+                                let encoded = match reply.try_encode() {
+                                    Ok(bytes) => bytes,
+                                    Err(err) => {
+                                        auth_err = Some(TransportError::Protocol(err));
+                                        break;
+                                    }
+                                };
                                 if let Err(err) = link.write(&encoded) {
                                     auth_err = Some(err);
                                     break;
@@ -498,10 +510,12 @@ impl BudsSession {
                                 reason,
                             }) => {
                                 // Transmit `0x51 pairResult=1` (or `0x51` ACK), then close channel.
-                                let _ = link.write_with_timeout(
-                                    &reply.encode(),
-                                    Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
-                                );
+                                if let Ok(encoded) = reply.try_encode() {
+                                    let _ = link.write_with_timeout(
+                                        &encoded,
+                                        Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
+                                    );
+                                }
                                 let error = buds_protocol::ProtocolError::AuthFailed(reason);
                                 tracing::warn!(%error, "SPP auth rejected; closing channel");
                                 auth_err = Some(TransportError::Protocol(error));
@@ -519,15 +533,22 @@ impl BudsSession {
                                 }
                             }
                             Ok(SppAuthAction::Authenticated(reply)) => {
-                                if let Some(ack) = reply
-                                    && let Err(err) = link.write_with_timeout(
-                                        &ack.encode(),
+                                if let Some(ack) = reply {
+                                    let encoded = match ack.try_encode() {
+                                        Ok(bytes) => bytes,
+                                        Err(err) => {
+                                            auth_err = Some(TransportError::Protocol(err));
+                                            break;
+                                        }
+                                    };
+                                    if let Err(err) = link.write_with_timeout(
+                                        &encoded,
                                         Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
-                                    )
-                                {
-                                    tracing::warn!(%err, "failed to send final SPP auth 0x51 ACK");
-                                    auth_err = Some(err);
-                                    break;
+                                    ) {
+                                        tracing::warn!(%err, "failed to send final SPP auth 0x51 ACK");
+                                        auth_err = Some(err);
+                                        break;
+                                    }
                                 }
                                 authenticated = true;
                                 trailing_frames.extend(frame_iter);
@@ -736,10 +757,11 @@ impl BudsSession {
             && let Some(seq) = frame.command_sequence()
         {
             let ack = RcspFrame::ack_response(frame.opcode, seq);
-            if let Err(err) = self.link.write_with_timeout(
-                &ack.encode(),
-                Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
-            ) {
+            let encoded = ack.try_encode()?;
+            if let Err(err) = self
+                .link
+                .write_with_timeout(&encoded, Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS))
+            {
                 tracing::debug!(%err, "failed to write unsolicited RCSP ACK");
                 if self.link.is_closed() || matches!(err, TransportError::Closed) {
                     ack_err = Some(err);
