@@ -544,13 +544,15 @@ impl AppState {
 
     /// Returns `true` when Bluetooth device rename (`0x0008`, `SET`-only on most firmware) is available.
     pub fn supports_rename(&self) -> bool {
-        if !self.is_connected() {
-            return false;
-        }
-        self.cloud_device
-            .as_ref()
-            .and_then(|d| d.allows_config(config_id::DEVICE_NAME))
-            .unwrap_or(true)
+        self.is_connected()
+    }
+
+    /// Returns `true` when Custom EQ bands can currently be edited or reset.
+    pub fn can_edit_custom_eq(&self) -> bool {
+        self.can_write_config(config_id::CUSTOM_EQ)
+            && self.custom_eq.is_some()
+            && !(self.spatial.spatial_enabled() && self.spatial_blocks_eq())
+            && self.eq_preset == EqPreset::Personalized
     }
 
     /// Returns `true` when enabling Dimensional/Spatial audio disables EQ on this model (L71 only).
@@ -726,7 +728,7 @@ impl AppState {
     }
 
     /// Official sales model number from Xiaomi's cloud catalog (e.g. `"M2549E1"`).
-    pub fn resolved_sales_model(&self) -> Option<&str> {
+    fn resolved_sales_model(&self) -> Option<&str> {
         self.cloud_device
             .as_ref()
             .and_then(CloudDeviceInfo::sales_model)
@@ -958,7 +960,7 @@ fn last_device_path() -> Option<PathBuf> {
     app_data_dir().map(|dir| dir.join("last_device.txt"))
 }
 
-pub fn load_last_device_id() -> Option<String> {
+fn load_last_device_id() -> Option<String> {
     let raw = last_device_path().and_then(|p| std::fs::read_to_string(p).ok())?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -975,7 +977,7 @@ fn ui_prefs_path() -> Option<PathBuf> {
     app_data_dir().map(|dir| dir.join("ui_prefs.json"))
 }
 
-pub fn load_ui_prefs() -> UiPrefs {
+fn load_ui_prefs() -> UiPrefs {
     let Some(path) = ui_prefs_path() else {
         return UiPrefs::default();
     };

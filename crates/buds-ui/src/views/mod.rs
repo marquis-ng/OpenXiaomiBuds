@@ -31,9 +31,9 @@ use buds_protocol::commands::{
     parse_wear_status,
 };
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, FindTarget, GestureActionValue,
-    GestureSide, NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig,
-    VoiceDetectionMode, WearStatus,
+    BatterySnapshot, CommuteMode, EqBand, EqPreset, FindTarget, GestureActionValue, GestureSide,
+    NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
+    WearStatus,
 };
 use buds_transport::PairedDevice;
 use windows_reactor::{
@@ -55,7 +55,7 @@ const AUTO_CONNECT_MAX_BACKOFF_SECS: u64 = 45;
 const APP_ICON_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.ico"));
 const TITLEBAR_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/titlebar_icon.png"));
 
-pub(crate) const SIDEBAR_WIDTH: f64 = 272.0;
+const SIDEBAR_WIDTH: f64 = 272.0;
 pub(crate) const ICON_COL_WIDTH: f64 = 24.0;
 pub(crate) const COMBOBOX_MIN_WIDTH: f64 = 156.0;
 
@@ -127,7 +127,7 @@ fn window_icon_path() -> Option<&'static str> {
 }
 
 /// Desktop page title (`28px` `SemiBold`, matching `WinUI` 3 `TitleTextBlockStyle`).
-pub(crate) fn page_title(title: &str) -> View {
+fn page_title(title: &str) -> View {
     TextBlock::new()
         .text(title)
         .font_size(28.0)
@@ -525,24 +525,11 @@ pub(crate) fn default_custom_eq_bands() -> Vec<EqBand> {
         .collect()
 }
 
-fn default_custom_eq() -> CustomEqState {
-    CustomEqState {
-        mode: 0x0A,
-        gain_bound: DEFAULT_CUSTOM_EQ_GAIN_BOUND,
-        eq_id: 1,
-        name: String::new(),
-        bands: default_custom_eq_bands(),
-    }
-}
-
 fn noise_mode_wear_warning(
     mode: NoiseMode,
     w: WearStatus,
     req: NoiseWearRequirement,
 ) -> Option<&'static str> {
-    if mode == NoiseMode::Off || req == NoiseWearRequirement::None {
-        return None;
-    }
     match (mode, req) {
         (NoiseMode::Anc, NoiseWearRequirement::BothEars) => {
             if !w.any_worn() {
@@ -793,6 +780,15 @@ impl BudsDashboard {
         } else {
             None
         };
+    }
+
+    fn finalize_missing_device_image(&mut self) {
+        if self.state.device_image_url.is_none()
+            && self.state.catalog_sync_done
+            && matches!(self.state.device_image, DeviceImageState::Loading)
+        {
+            self.state.device_image = DeviceImageState::Unavailable;
+        }
     }
 
     fn clear_banner(&mut self) {
@@ -1544,15 +1540,13 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::SetEqPreset(preset));
             }
             AppMessage::SetCustomEqBand { index, gain_db } => {
-                if !self.state.can_write_config(config_id::CUSTOM_EQ)
-                    || self.state.custom_eq.is_none()
-                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
-                    || self.state.eq_preset != EqPreset::Personalized
-                {
+                if !self.state.can_edit_custom_eq() {
                     return;
                 }
                 let (index, gain_db) = (*index, *gain_db);
-                let eq = self.state.custom_eq.get_or_insert_with(default_custom_eq);
+                let Some(eq) = self.state.custom_eq.as_mut() else {
+                    return;
+                };
                 if eq.bands.is_empty() {
                     eq.bands = default_custom_eq_bands();
                 }
@@ -1572,21 +1566,13 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::PreviewCustomEq(bands));
             }
             AppMessage::RequestResetCustomEq => {
-                if !self.state.can_write_config(config_id::CUSTOM_EQ)
-                    || self.state.custom_eq.is_none()
-                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
-                    || self.state.eq_preset != EqPreset::Personalized
-                {
+                if !self.state.can_edit_custom_eq() {
                     return;
                 }
                 self.state.pending_dialog = Some(ConfirmDialog::ResetCustomEq);
             }
             AppMessage::ResetCustomEq => {
-                if !self.state.can_write_config(config_id::CUSTOM_EQ)
-                    || self.state.custom_eq.is_none()
-                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
-                    || self.state.eq_preset != EqPreset::Personalized
-                {
+                if !self.state.can_edit_custom_eq() {
                     return;
                 }
                 self.last_eq_drag = None;
@@ -1808,11 +1794,7 @@ impl BudsDashboard {
             }
             AppMessage::CatalogSyncFailed => {
                 self.state.catalog_sync_done = true;
-                if self.state.device_image_url.is_none()
-                    && matches!(self.state.device_image, DeviceImageState::Loading)
-                {
-                    self.state.device_image = DeviceImageState::Unavailable;
-                }
+                self.finalize_missing_device_image();
             }
             AppMessage::DeviceImageLoaded { url, bytes }
                 if self.state.device_image_url.as_deref() == Some(url.as_str()) =>
@@ -2090,12 +2072,7 @@ impl BudsDashboard {
                     self.state.pending_dialog = None;
                 }
                 self.clear_banner();
-                if self.state.device_image_url.is_none()
-                    && self.state.catalog_sync_done
-                    && matches!(self.state.device_image, DeviceImageState::Loading)
-                {
-                    self.state.device_image = DeviceImageState::Unavailable;
-                }
+                self.finalize_missing_device_image();
                 self.cancel_bg_idle_disconnect();
             }
             AppMessage::SessionDisconnected { generation, reason } if generation == current_gen => {
@@ -2115,12 +2092,7 @@ impl BudsDashboard {
                 self.state.reset_device_state(true);
                 self.state.battery = BatterySnapshot::default();
                 self.state.fit_test_generation = self.state.fit_test_generation.wrapping_add(1);
-                if self.state.device_image_url.is_none()
-                    && self.state.catalog_sync_done
-                    && matches!(self.state.device_image, DeviceImageState::Loading)
-                {
-                    self.state.device_image = DeviceImageState::Unavailable;
-                }
+                self.finalize_missing_device_image();
             }
             AppMessage::BatteryUpdated {
                 generation,
@@ -2271,12 +2243,7 @@ impl BudsDashboard {
                         .min(AUTO_CONNECT_MAX_BACKOFF_SECS);
                     self.last_auto_connect_at = Some(Instant::now());
                     self.state.status = ConnectionStatus::Error(message.clone());
-                    if self.state.device_image_url.is_none()
-                        && self.state.catalog_sync_done
-                        && matches!(self.state.device_image, DeviceImageState::Loading)
-                    {
-                        self.state.device_image = DeviceImageState::Unavailable;
-                    }
+                    self.finalize_missing_device_image();
                     self.cancel_bg_idle_disconnect();
                 }
                 self.show_banner(ctx, BannerSeverity::Error, message);

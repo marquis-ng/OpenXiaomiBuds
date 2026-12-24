@@ -132,7 +132,7 @@ pub fn arm_startup_cloak() {
 }
 
 /// Removes the temporary startup `WH_CBT` cloak hook if still installed.
-pub fn disarm_startup_cloak() {
+fn disarm_startup_cloak() {
     let raw = STARTUP_CBT_HOOK.swap(0, Ordering::AcqRel);
     if raw != 0 {
         // SAFETY: `raw` is a valid `HHOOK` returned by `SetWindowsHookExW`.

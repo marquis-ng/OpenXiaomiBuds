@@ -352,7 +352,7 @@ pub fn clear_cache() -> Result<(), String> {
 }
 
 /// Persists `catalog` to `%LOCALAPPDATA%\OpenXiaomiBuds\product_catalog.json`.
-pub fn save_cached_catalog(catalog: &ProductCatalog) {
+fn save_cached_catalog(catalog: &ProductCatalog) {
     let Some(path) = catalog_cache_path() else {
         return;
     };

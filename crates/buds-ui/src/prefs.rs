@@ -177,7 +177,7 @@ const RUN_SUBKEY: windows_core::PCWSTR =
 const RUN_VALUE_NAME: windows_core::PCWSTR = windows_core::w!("OpenXiaomiBuds");
 
 /// Checks whether the current user's Windows startup `Run` key contains `OpenXiaomiBuds`.
-pub fn is_start_with_windows_registered() -> bool {
+fn is_start_with_windows_registered() -> bool {
     const MAX_RUN_VALUE_BYTES: u32 = 64 * 1024;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{

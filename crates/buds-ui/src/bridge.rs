@@ -259,6 +259,45 @@ impl<T> DebounceSlot<T> {
     }
 }
 
+struct WorkerTimers {
+    pending_noise: DebounceSlot<(NoiseMode, u8)>,
+    pending_eq_preview: DebounceSlot<Vec<EqBand>>,
+    pending_eq_save: DebounceSlot<Vec<EqBand>>,
+    pending_notif_vol: DebounceSlot<u8>,
+    fit_audio_fallback: DebounceSlot<()>,
+    fit_timeout: DebounceSlot<()>,
+}
+
+impl WorkerTimers {
+    fn new() -> Self {
+        Self {
+            pending_noise: DebounceSlot::new(NOISE_SLIDER_DEBOUNCE),
+            pending_eq_preview: DebounceSlot::new(EQ_SLIDER_DEBOUNCE),
+            pending_eq_save: DebounceSlot::new(EQ_SAVE_DEBOUNCE),
+            pending_notif_vol: DebounceSlot::new(NOTIF_VOL_DEBOUNCE),
+            fit_audio_fallback: DebounceSlot::new(FIT_TEST_AUDIO_FALLBACK_DELAY),
+            fit_timeout: DebounceSlot::new(FIT_TEST_TIMEOUT),
+        }
+    }
+
+    fn clear_sliders(&mut self) {
+        self.pending_noise.clear();
+        self.pending_eq_preview.clear();
+        self.pending_eq_save.clear();
+        self.pending_notif_vol.clear();
+    }
+
+    fn clear_fit(&mut self) {
+        self.fit_audio_fallback.clear();
+        self.fit_timeout.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.clear_sliders();
+        self.clear_fit();
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveFitTest {
     kind: FitTestKind,
@@ -296,12 +335,7 @@ async fn run_worker_loop<F>(
         evt_tx,
         evt_rx,
     };
-    let mut pending_noise: DebounceSlot<(NoiseMode, u8)> = DebounceSlot::new(NOISE_SLIDER_DEBOUNCE);
-    let mut pending_eq_preview: DebounceSlot<Vec<EqBand>> = DebounceSlot::new(EQ_SLIDER_DEBOUNCE);
-    let mut pending_eq_save: DebounceSlot<Vec<EqBand>> = DebounceSlot::new(EQ_SAVE_DEBOUNCE);
-    let mut pending_notif_vol: DebounceSlot<u8> = DebounceSlot::new(NOTIF_VOL_DEBOUNCE);
-    let mut fit_audio_fallback: DebounceSlot<()> = DebounceSlot::new(FIT_TEST_AUDIO_FALLBACK_DELAY);
-    let mut fit_timeout: DebounceSlot<()> = DebounceSlot::new(FIT_TEST_TIMEOUT);
+    let mut timers = WorkerTimers::new();
 
     loop {
         tokio::select! {
@@ -310,7 +344,7 @@ async fn run_worker_loop<F>(
                 let sync_commute = sync_noise
                     || matches!(evt, SessionEvent::ConfigNotified { config_id: config_id::NOISE_LEVEL, .. });
                 if sync_commute {
-                    pending_noise.clear();
+                    timers.pending_noise.clear();
                 }
                 let fit_notify_event = if let Some(active) = ctx.active_fit_test
                     && let SessionEvent::ConfigNotified {
@@ -328,8 +362,8 @@ async fn run_worker_loop<F>(
                     handle_fit_notify(
                         fit_evt,
                         &mut ctx,
-                        &mut fit_audio_fallback,
-                        &mut fit_timeout,
+                        &mut timers.fit_audio_fallback,
+                        &mut timers.fit_timeout,
                         &*on_msg,
                     )
                     .await;
@@ -384,12 +418,7 @@ async fn run_worker_loop<F>(
                             continue;
                         }
                         audio::stop_playback();
-                        pending_noise.clear();
-                        pending_eq_preview.clear();
-                        pending_eq_save.clear();
-                        pending_notif_vol.clear();
-                        fit_audio_fallback.clear();
-                        fit_timeout.clear();
+                        timers.clear_all();
                         ctx.generation = generation;
                         ctx.active_find_target = None;
                         if let Some(active) = ctx.active_fit_test.take()
@@ -410,8 +439,7 @@ async fn run_worker_loop<F>(
                     }
                     WorkerCommand::Shutdown => {
                         audio::stop_playback();
-                        fit_audio_fallback.clear();
-                        fit_timeout.clear();
+                        timers.clear_fit();
                         if let Some(active) = ctx.active_fit_test.take()
                             && let Some(s) = ctx.session.as_mut()
                         {
@@ -433,8 +461,8 @@ async fn run_worker_loop<F>(
                             kind,
                             fit_gen,
                             &mut ctx,
-                            &mut fit_audio_fallback,
-                            &mut fit_timeout,
+                            &mut timers.fit_audio_fallback,
+                            &mut timers.fit_timeout,
                             &*on_msg,
                         )
                         .await;
@@ -442,8 +470,8 @@ async fn run_worker_loop<F>(
                     WorkerCommand::CancelFitTest => {
                         finish_fit_test(
                             &mut ctx,
-                            &mut fit_audio_fallback,
-                            &mut fit_timeout,
+                            &mut timers.fit_audio_fallback,
+                            &mut timers.fit_timeout,
                             true,
                             None,
                             None,
@@ -515,38 +543,34 @@ async fn run_worker_loop<F>(
                         });
                     }
                     WorkerCommand::SetNoiseLevel { mode, level } => {
-                        pending_noise.schedule((mode, level));
+                        timers.pending_noise.schedule((mode, level));
                     }
                     WorkerCommand::PreviewCustomEq(bands) => {
-                        pending_eq_preview.schedule(bands.clone());
-                        pending_eq_save.schedule(bands);
+                        timers.pending_eq_preview.schedule(bands.clone());
+                        timers.pending_eq_save.schedule(bands);
                     }
                     WorkerCommand::SetNotificationVolume(vol) => {
-                        pending_notif_vol.schedule(vol);
+                        timers.pending_notif_vol.schedule(vol);
                     }
                     other => {
                         match &other {
                             WorkerCommand::Connect { generation, .. } => {
-                                pending_noise.clear();
-                                pending_eq_preview.clear();
-                                pending_eq_save.clear();
-                                pending_notif_vol.clear();
+                                timers.clear_sliders();
                                 if ctx.latest_connect_gen.load(Ordering::SeqCst) <= *generation {
                                     audio::stop_playback();
-                                    fit_audio_fallback.clear();
-                                    fit_timeout.clear();
+                                    timers.clear_fit();
                                 }
                             }
                             WorkerCommand::SetNoiseMode(_) | WorkerCommand::SetCommuteMode(_) => {
-                                pending_noise.clear();
+                                timers.pending_noise.clear();
                             }
                             WorkerCommand::SetEqPreset(_)
                             | WorkerCommand::ResetCustomEq
                             | WorkerCommand::SetSpatial { .. }
                             | WorkerCommand::SetVirtualSurround(_)
                             | WorkerCommand::SetSpatialAudioMode(_) => {
-                                pending_eq_preview.clear();
-                                pending_eq_save.clear();
+                                timers.pending_eq_preview.clear();
+                                timers.pending_eq_save.clear();
                             }
                             _ => {}
                         }
@@ -554,8 +578,8 @@ async fn run_worker_loop<F>(
                     }
                 }
             }
-            () = pending_noise.wait() => {
-                if let Some((mode, level)) = pending_noise.take() {
+            () = timers.pending_noise.wait() => {
+                if let Some((mode, level)) = timers.pending_noise.take() {
                     handle_command(
                         WorkerCommand::SetNoiseLevel { mode, level },
                         &mut ctx,
@@ -564,15 +588,15 @@ async fn run_worker_loop<F>(
                     .await;
                 }
             }
-            () = pending_eq_preview.wait() => {
-                if let Some(bands) = pending_eq_preview.take()
+            () = timers.pending_eq_preview.wait() => {
+                if let Some(bands) = timers.pending_eq_preview.take()
                     && !handle_preview_eq(bands, &mut ctx, &*on_msg).await
                 {
-                    pending_eq_save.clear();
+                    timers.pending_eq_save.clear();
                 }
             }
-            () = pending_eq_save.wait() => {
-                if let Some(bands) = pending_eq_save.take() {
+            () = timers.pending_eq_save.wait() => {
+                if let Some(bands) = timers.pending_eq_save.take() {
                     handle_command(
                         WorkerCommand::SaveCustomEq(bands),
                         &mut ctx,
@@ -581,8 +605,8 @@ async fn run_worker_loop<F>(
                     .await;
                 }
             }
-            () = pending_notif_vol.wait() => {
-                if let Some(vol) = pending_notif_vol.take() {
+            () = timers.pending_notif_vol.wait() => {
+                if let Some(vol) = timers.pending_notif_vol.take() {
                     handle_command(
                         WorkerCommand::SetNotificationVolume(vol),
                         &mut ctx,
@@ -591,8 +615,8 @@ async fn run_worker_loop<F>(
                     .await;
                 }
             }
-            () = fit_audio_fallback.wait() => {
-                if fit_audio_fallback.take().is_some()
+            () = timers.fit_audio_fallback.wait() => {
+                if timers.fit_audio_fallback.take().is_some()
                     && let Some(active) = ctx.active_fit_test.as_mut()
                     && !active.audio_started
                 {
@@ -602,12 +626,12 @@ async fn run_worker_loop<F>(
                     active.audio_started = true;
                 }
             }
-            () = fit_timeout.wait() => {
-                if fit_timeout.take().is_some() && ctx.active_fit_test.is_some() {
+            () = timers.fit_timeout.wait() => {
+                if timers.fit_timeout.take().is_some() && ctx.active_fit_test.is_some() {
                     finish_fit_test(
                         &mut ctx,
-                        &mut fit_audio_fallback,
-                        &mut fit_timeout,
+                        &mut timers.fit_audio_fallback,
+                        &mut timers.fit_timeout,
                         true,
                         None,
                         Some(
@@ -632,12 +656,7 @@ async fn run_worker_loop<F>(
                     ctx.session = None;
                     ctx.active_find_target = None;
                     ctx.active_fit_test = None;
-                    pending_noise.clear();
-                    pending_eq_preview.clear();
-                    pending_eq_save.clear();
-                    pending_notif_vol.clear();
-                    fit_audio_fallback.clear();
-                    fit_timeout.clear();
+                    timers.clear_all();
                     reset_event_channel(&mut ctx);
                     on_msg(AppMessage::SessionDisconnected {
                         generation: ctx.generation,
@@ -654,12 +673,7 @@ async fn run_worker_loop<F>(
         }
         if ctx.session.as_ref().is_some_and(BudsSession::is_closed) {
             audio::stop_playback();
-            pending_noise.clear();
-            pending_eq_preview.clear();
-            pending_eq_save.clear();
-            pending_notif_vol.clear();
-            fit_audio_fallback.clear();
-            fit_timeout.clear();
+            timers.clear_all();
             ctx.active_find_target = None;
             ctx.active_fit_test = None;
             if let Some(s) = ctx.session.take() {
