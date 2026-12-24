@@ -307,6 +307,7 @@ struct ActiveFitTest {
 
 struct WorkerCtx {
     session: Option<BudsSession>,
+    connected_container_id: Option<u128>,
     generation: u64,
     latest_connect_gen: Arc<AtomicU64>,
     catalog: Arc<RwLock<Option<ProductCatalog>>>,
@@ -327,6 +328,7 @@ async fn run_worker_loop<F>(
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<SessionEvent>();
     let mut ctx = WorkerCtx {
         session: None,
+        connected_container_id: None,
         generation: 0,
         latest_connect_gen,
         catalog: Arc::new(RwLock::new(cloud::load_cached_catalog())),
@@ -620,7 +622,7 @@ async fn run_worker_loop<F>(
                     && let Some(active) = ctx.active_fit_test.as_mut()
                     && !active.audio_started
                 {
-                    if let Err(err_code) = audio::play_fit_test_cue() {
+                    if let Err(err_code) = audio::play_fit_test_cue(ctx.connected_container_id) {
                         tracing::warn!(err_code, "PlaySoundW failed on fit test fallback start");
                     }
                     active.audio_started = true;
@@ -654,6 +656,7 @@ async fn run_worker_loop<F>(
                     tracing::warn!(%err, "control link closed while idle");
                     audio::stop_playback();
                     ctx.session = None;
+                    ctx.connected_container_id = None;
                     ctx.active_find_target = None;
                     ctx.active_fit_test = None;
                     timers.clear_all();
@@ -674,6 +677,7 @@ async fn run_worker_loop<F>(
         if ctx.session.as_ref().is_some_and(BudsSession::is_closed) {
             audio::stop_playback();
             timers.clear_all();
+            ctx.connected_container_id = None;
             ctx.active_find_target = None;
             ctx.active_fit_test = None;
             if let Some(s) = ctx.session.take() {
@@ -817,6 +821,7 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
 ) {
     let prev_gen = ctx.generation;
     ctx.generation = generation;
+    ctx.connected_container_id = None;
     ctx.active_find_target = None;
     if let Some(active) = ctx.active_fit_test.take()
         && let Some(prev) = ctx.session.as_mut()
@@ -919,6 +924,7 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
             }
             on_msg(AppMessage::InitialProbeCompleted { generation });
             drain_session_events(generation, &mut ctx.evt_rx, on_msg);
+            ctx.connected_container_id = device.container_id;
             ctx.session = Some(s);
         }
         Err(err) => {
@@ -1638,7 +1644,7 @@ async fn handle_fit_notify<F: Fn(AppMessage)>(
         FitTestEvent::ReadyStartAudio => {
             fit_audio_fallback.clear();
             if !active.audio_started {
-                if let Err(err_code) = audio::play_fit_test_cue() {
+                if let Err(err_code) = audio::play_fit_test_cue(ctx.connected_container_id) {
                     tracing::warn!(err_code, "PlaySoundW failed while starting fit test cue");
                 }
                 active.audio_started = true;

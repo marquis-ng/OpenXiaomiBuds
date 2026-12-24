@@ -10,9 +10,10 @@ mod imp {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::Audio::{
-        CALLBACK_EVENT, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
-        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
-        waveOutWrite,
+        CALLBACK_EVENT, DEVICE_STATE_ACTIVE, HWAVEOUT, IMMDeviceEnumerator, MMDeviceEnumerator,
+        WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE, eConsole, eRender,
+        waveOutClose, waveOutGetNumDevs, waveOutMessage, waveOutOpen, waveOutPrepareHeader,
+        waveOutReset, waveOutUnprepareHeader, waveOutWrite,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -157,6 +158,7 @@ mod imp {
 
     #[allow(clippy::too_many_lines)]
     fn run_waveout_loop(
+        target_container_id: Option<u128>,
         stop: &Arc<AtomicBool>,
         start_tx: &mpsc::SyncSender<Result<(), u32>>,
     ) -> Result<(), u32> {
@@ -188,18 +190,39 @@ mod imp {
         };
         let done_event = EventGuard(raw_event);
 
+        let target_dev_id = target_container_id
+            .and_then(resolve_waveout_device_id)
+            .unwrap_or(WAVE_MAPPER);
         let mut hwo = HWAVEOUT::default();
         // SAFETY: `hwo` and `format` are valid stack locals; `done_event.0` outlives `waveOutClose`.
-        let open_err = unsafe {
+        let mut open_err = unsafe {
             waveOutOpen(
                 Some(&raw mut hwo),
-                WAVE_MAPPER,
+                target_dev_id,
                 &raw const format,
                 Some(done_event.0.0 as usize),
                 None,
                 CALLBACK_EVENT,
             )
         };
+        if open_err != 0 && target_dev_id != WAVE_MAPPER {
+            tracing::warn!(
+                target_dev_id,
+                code = open_err,
+                "targeted fit-test waveOutOpen failed; falling back to default output"
+            );
+            // SAFETY: Retry with `WAVE_MAPPER` using the same valid locals.
+            open_err = unsafe {
+                waveOutOpen(
+                    Some(&raw mut hwo),
+                    WAVE_MAPPER,
+                    &raw const format,
+                    Some(done_event.0.0 as usize),
+                    None,
+                    CALLBACK_EVENT,
+                )
+            };
+        }
         if open_err != 0 {
             let _ = start_tx.send(Err(open_err));
             return Err(open_err);
@@ -327,8 +350,10 @@ mod imp {
         failed_code.map_or(Ok(()), Err)
     }
 
-    /// Starts asynchronous looping playback of the embedded ear-tip fit test audio cue.
-    pub fn play_fit_test_cue() -> Result<(), u32> {
+    /// Starts asynchronous looping playback of the embedded ear-tip fit test audio cue,
+    /// targeting the active audio render endpoint matching `target_container_id` when available
+    /// and falling back to Windows' default output (`WAVE_MAPPER`).
+    pub fn play_fit_test_cue(target_container_id: Option<u128>) -> Result<(), u32> {
         let stop = Arc::new(AtomicBool::new(false));
         let (prev, my_gen) = {
             let mut state = AUDIO_STATE
@@ -353,7 +378,7 @@ mod imp {
         let Ok(thread) = thread::Builder::new()
             .name("buds-fit-test-audio".into())
             .spawn(move || {
-                if let Err(code) = run_waveout_loop(&stop_bg, &start_tx) {
+                if let Err(code) = run_waveout_loop(target_container_id, &stop_bg, &start_tx) {
                     tracing::warn!(code, "fit-test waveOut playback failed");
                 }
             })
@@ -449,22 +474,171 @@ mod imp {
         }
     }
 
+    // Standard Windows `PKEY_Device_ContainerId` (`{8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}`, pid 2).
+    const PKEY_DEVICE_CONTAINER_ID: windows::Win32::Foundation::PROPERTYKEY =
+        windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0x8c7e_d206_3f8a_4827_b3ab_ae9e_1fae_fc6c),
+            pid: 2,
+        };
+
+    // Standard Windows `PKEY_Device_FriendlyName` (`{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid 14).
+    const PKEY_DEVICE_FRIENDLY_NAME: windows::Win32::Foundation::PROPERTYKEY =
+        windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+            pid: 14,
+        };
+
+    // Standard Windows `PKEY_Device_EnumeratorName` (`{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid 24).
+    const PKEY_DEVICE_ENUMERATOR_NAME: windows::Win32::Foundation::PROPERTYKEY =
+        windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+            pid: 24,
+        };
+
+    struct ComInitGuard(bool);
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Matches a successful `CoInitializeEx` on this thread.
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn resolve_waveout_device_id(target_container_id: u128) -> Option<u32> {
+        let endpoint_id = find_render_endpoint_id_for_container(target_container_id)?;
+        find_waveout_device_by_endpoint_id(&endpoint_id)
+    }
+
+    /// Finds an active Windows audio render endpoint belonging to `target_container_id`,
+    /// preferring stereo A2DP over Hands-Free (HFP) when both are exposed for the same earbuds.
+    fn find_render_endpoint_id_for_container(target_container_id: u128) -> Option<String> {
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            STGM_READ,
+        };
+
+        // SAFETY: Initializes COM on the background audio thread; `ComInitGuard` balances `S_OK`/`S_FALSE`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _com_guard = ComInitGuard(hr.is_ok());
+
+        // SAFETY: COM is initialized on this thread; interfaces are released on drop.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+        // SAFETY: `enumerator` is valid.
+        let collection =
+            unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
+        // SAFETY: `collection` is valid.
+        let count = unsafe { collection.GetCount() }.ok()?;
+
+        let mut fallback_hfp: Option<String> = None;
+        for idx in 0..count {
+            // SAFETY: `idx < count`.
+            let Ok(device) = (unsafe { collection.Item(idx) }) else {
+                continue;
+            };
+            // SAFETY: `device` is valid.
+            let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+                continue;
+            };
+            let cid_key = PKEY_DEVICE_CONTAINER_ID;
+            // SAFETY: `store` is valid.
+            let Ok(cid_prop) = (unsafe { store.GetValue(&raw const cid_key) }) else {
+                continue;
+            };
+            if parse_guid_u128(&cid_prop.to_string()) != Some(target_container_id) {
+                continue;
+            }
+
+            // SAFETY: `device.GetId()` allocates a NUL-terminated UTF-16 string via `CoTaskMemAlloc`.
+            let Ok(raw_id) = (unsafe { device.GetId() }) else {
+                continue;
+            };
+            let endpoint_id = unsafe { raw_id.to_string() }.ok();
+            // SAFETY: `raw_id` was allocated by `IMMDevice::GetId`.
+            unsafe {
+                CoTaskMemFree(Some(raw_id.0.cast()));
+            }
+            let Some(endpoint_id) = endpoint_id else {
+                continue;
+            };
+
+            let enum_key = PKEY_DEVICE_ENUMERATOR_NAME;
+            // SAFETY: `store` is valid.
+            let is_hfp_enum = unsafe { store.GetValue(&raw const enum_key) }
+                .is_ok_and(|p| p.to_string().eq_ignore_ascii_case("BTHHFENUM"));
+            let name_key = PKEY_DEVICE_FRIENDLY_NAME;
+            // SAFETY: `store` is valid.
+            let is_hands_free = is_hfp_enum
+                || unsafe { store.GetValue(&raw const name_key) }.is_ok_and(|p| {
+                    let lower = p.to_string().to_ascii_lowercase();
+                    lower.contains("hands-free") || lower.contains("ag audio")
+                });
+            if !is_hands_free {
+                return Some(endpoint_id);
+            }
+            if fallback_hfp.is_none() {
+                fallback_hfp = Some(endpoint_id);
+            }
+        }
+        fallback_hfp
+    }
+
+    /// Maps a WASAPI endpoint ID (`IMMDevice::GetId`) to its `WinMM` `waveOut` device index via
+    /// `DRV_QUERYFUNCTIONINSTANCEID` (`mmddk.h`).
+    fn find_waveout_device_by_endpoint_id(endpoint_id: &str) -> Option<u32> {
+        const DRV_QUERYFUNCTIONINSTANCEID: u32 = 0x0800 + 17;
+        const DRV_QUERYFUNCTIONINSTANCEIDSIZE: u32 = 0x0800 + 18;
+
+        // SAFETY: `waveOutGetNumDevs` takes no arguments and is thread-safe.
+        let count = unsafe { waveOutGetNumDevs() };
+        for dev_id in 0..count {
+            let dev_handle = HWAVEOUT(dev_id as usize as *mut std::ffi::c_void);
+            let mut byte_len: usize = 0;
+            // SAFETY: Passing a device index cast to `HWAVEOUT` is the documented WinMM protocol
+            // for `DRV_QUERYFUNCTIONINSTANCEIDSIZE`; `byte_len` is a valid `size_t` (`usize`) out-parameter.
+            let size_res = unsafe {
+                waveOutMessage(
+                    Some(dev_handle),
+                    DRV_QUERYFUNCTIONINSTANCEIDSIZE,
+                    (&raw mut byte_len) as usize,
+                    0,
+                )
+            };
+            if size_res != 0 || !(2..=4096).contains(&byte_len) {
+                continue;
+            }
+            let mut wide = vec![0u16; byte_len.div_ceil(2)];
+            // SAFETY: `wide` holds at least `byte_len` bytes for `DRV_QUERYFUNCTIONINSTANCEID`.
+            let id_res = unsafe {
+                waveOutMessage(
+                    Some(dev_handle),
+                    DRV_QUERYFUNCTIONINSTANCEID,
+                    wide.as_mut_ptr() as usize,
+                    byte_len,
+                )
+            };
+            if id_res != 0 {
+                continue;
+            }
+            while wide.last() == Some(&0) {
+                wide.pop();
+            }
+            if String::from_utf16_lossy(&wide).eq_ignore_ascii_case(endpoint_id) {
+                return Some(dev_id);
+            }
+        }
+        None
+    }
+
     /// Returns the `DEVPKEY_Device_ContainerId` GUID (as big-endian `u128`) of Windows' current
     /// default console audio render endpoint, used to target the global noise-control hotkey when multiple earbuds
     /// are connected simultaneously.
     pub fn default_audio_output_container_id() -> Option<u128> {
-        use windows::Win32::Foundation::PROPERTYKEY;
-        use windows::Win32::Media::Audio::{
-            IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
-        };
         use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
-        use windows_core::GUID;
-
-        // Standard Windows `PKEY_Device_ContainerId` (`{8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}`, pid 2).
-        const PKEY_DEVICE_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
-            fmtid: GUID::from_u128(0x8c7e_d206_3f8a_4827_b3ab_ae9e_1fae_fc6c),
-            pid: 2,
-        };
 
         // SAFETY: Called on the COM-initialized UI thread; COM interfaces are released on drop.
         let enumerator: IMMDeviceEnumerator =
