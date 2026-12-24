@@ -50,7 +50,7 @@ impl ConnectionWatcher {
 
 #[cfg(windows)]
 mod win_impl {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, mpsc as std_mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -87,12 +87,27 @@ mod win_impl {
     #[derive(Default)]
     struct WatchState {
         known_connected: HashMap<String, bool>,
+        prev_connected_before_restart: HashSet<String>,
         initial_done: bool,
+    }
+
+    impl WatchState {
+        fn snapshot_connected(&self) -> HashSet<String> {
+            let mut ids: HashSet<String> = self
+                .known_connected
+                .iter()
+                .filter(|&(_, &connected)| connected)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.extend(self.prev_connected_before_restart.iter().cloned());
+            ids
+        }
     }
 
     struct WatchedDevice {
         id: u64,
         watcher: DeviceWatcher,
+        state: Arc<Mutex<WatchState>>,
         added_token: Option<i64>,
         updated_token: Option<i64>,
         removed_token: Option<i64>,
@@ -149,11 +164,26 @@ mod win_impl {
                         next_id = next_id.wrapping_add(1).max(1);
                         id
                     };
-                    let mut classic =
-                        start_slot(WatcherSlot::Classic, alloc_id(), &tx, &ctrl_tx_thread, false)
-                            .ok();
-                    let mut ble =
-                        start_slot(WatcherSlot::Ble, alloc_id(), &tx, &ctrl_tx_thread, false).ok();
+                    let mut classic = start_slot(
+                        WatcherSlot::Classic,
+                        alloc_id(),
+                        &tx,
+                        &ctrl_tx_thread,
+                        false,
+                        HashSet::new(),
+                    )
+                    .ok();
+                    let mut ble = start_slot(
+                        WatcherSlot::Ble,
+                        alloc_id(),
+                        &tx,
+                        &ctrl_tx_thread,
+                        false,
+                        HashSet::new(),
+                    )
+                    .ok();
+                    let mut classic_prev_connected: HashSet<String> = HashSet::new();
+                    let mut ble_prev_connected: HashSet<String> = HashSet::new();
 
                     if classic.is_none() && ble.is_none() {
                         let _ = init_tx.send(Err(TransportError::Platform(
@@ -206,7 +236,11 @@ mod win_impl {
                                 tracing::info!(
                                     "Classic Bluetooth DeviceWatcher stopped; scheduling restart"
                                 );
-                                classic = None;
+                                if let Some(prev) = classic.take()
+                                    && let Ok(guard) = prev.state.lock()
+                                {
+                                    classic_prev_connected = guard.snapshot_connected();
+                                }
                                 if classic_started_at
                                     .take()
                                     .is_some_and(|t| t.elapsed() >= HEALTHY_UPTIME)
@@ -225,7 +259,11 @@ mod win_impl {
                                 tracing::info!(
                                     "BLE DeviceWatcher stopped; scheduling restart"
                                 );
-                                ble = None;
+                                if let Some(prev) = ble.take()
+                                    && let Ok(guard) = prev.state.lock()
+                                {
+                                    ble_prev_connected = guard.snapshot_connected();
+                                }
                                 if ble_started_at
                                     .take()
                                     .is_some_and(|t| t.elapsed() >= HEALTHY_UPTIME)
@@ -245,8 +283,10 @@ mod win_impl {
                                         &tx,
                                         &ctrl_tx_thread,
                                         true,
+                                        classic_prev_connected.clone(),
                                     ) {
                                         Ok(w) => {
+                                            classic_prev_connected.clear();
                                             classic = Some(w);
                                             classic_started_at = Some(std::time::Instant::now());
                                             classic_retry_at = None;
@@ -273,8 +313,10 @@ mod win_impl {
                                         &tx,
                                         &ctrl_tx_thread,
                                         true,
+                                        ble_prev_connected.clone(),
                                     ) {
                                         Ok(w) => {
+                                            ble_prev_connected.clear();
                                             ble = Some(w);
                                             ble_started_at = Some(std::time::Instant::now());
                                             ble_retry_at = None;
@@ -342,6 +384,7 @@ mod win_impl {
         tx: &mpsc::UnboundedSender<OsConnectionEvent>,
         ctrl_tx: &std_mpsc::Sender<CtrlMsg>,
         emit_initial_connected: bool,
+        prev_connected: HashSet<String>,
     ) -> Result<WatchedDevice, TransportError> {
         let selector = match slot {
             WatcherSlot::Classic => BluetoothDevice::GetDeviceSelectorFromPairingState(true)
@@ -349,7 +392,15 @@ mod win_impl {
             WatcherSlot::Ble => BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
                 .map_err(|e| TransportError::Platform(format!("BLE selector failed: {e}")))?,
         };
-        start_one_watcher(&selector, slot, id, tx, ctrl_tx, emit_initial_connected)
+        start_one_watcher(
+            &selector,
+            slot,
+            id,
+            tx,
+            ctrl_tx,
+            emit_initial_connected,
+            prev_connected,
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -360,6 +411,7 @@ mod win_impl {
         tx: &mpsc::UnboundedSender<OsConnectionEvent>,
         ctrl_tx: &std_mpsc::Sender<CtrlMsg>,
         emit_initial_connected: bool,
+        prev_connected: HashSet<String>,
     ) -> Result<WatchedDevice, TransportError> {
         let transport = match slot {
             WatcherSlot::Ble => TransportKind::BleGatt,
@@ -373,7 +425,11 @@ mod win_impl {
         )
         .map_err(|e| TransportError::Platform(format!("CreateWatcher failed: {e}")))?;
 
-        let state = Arc::new(Mutex::new(WatchState::default()));
+        let state = Arc::new(Mutex::new(WatchState {
+            known_connected: HashMap::new(),
+            prev_connected_before_restart: prev_connected,
+            initial_done: false,
+        }));
 
         // Added: seed known state; notify if connected after initial scan or on post-restart enumeration
         // (e.g. after Sleep/Wake or Bluetooth radio toggle).
@@ -394,6 +450,8 @@ mod win_impl {
                         .and_then(|p| read_bool_prop(&p, PROP_IS_CONNECTED))
                         .unwrap_or(false);
                     if let Ok(mut guard) = state.lock() {
+                        let was_connected_before_restart =
+                            guard.prev_connected_before_restart.remove(&id);
                         let prev = guard.known_connected.insert(id.clone(), is_conn);
                         if (guard.initial_done || emit_initial_connected)
                             && is_conn
@@ -405,6 +463,14 @@ mod win_impl {
                                 mac_address,
                                 transport,
                                 connected: true,
+                            });
+                        } else if !is_conn && was_connected_before_restart {
+                            let mac_address = parse_mac_from_device_id(&id);
+                            let _ = tx.send(OsConnectionEvent {
+                                device_id: id,
+                                mac_address,
+                                transport,
+                                connected: false,
                             });
                         }
                     }
@@ -470,6 +536,7 @@ mod win_impl {
         let mut entry = WatchedDevice {
             id,
             watcher,
+            state: Arc::clone(&state),
             added_token,
             updated_token,
             removed_token: None,
@@ -488,15 +555,17 @@ mod win_impl {
                     };
                     if let Ok(id) = update.Id().map(|s| s.to_string_lossy())
                         && let Ok(mut guard) = state.lock()
-                        && guard.known_connected.remove(&id) == Some(true)
                     {
-                        let mac_address = parse_mac_from_device_id(&id);
-                        let _ = tx.send(OsConnectionEvent {
-                            device_id: id,
-                            mac_address,
-                            transport,
-                            connected: false,
-                        });
+                        let was_prev = guard.prev_connected_before_restart.remove(&id);
+                        if guard.known_connected.remove(&id) == Some(true) || was_prev {
+                            let mac_address = parse_mac_from_device_id(&id);
+                            let _ = tx.send(OsConnectionEvent {
+                                device_id: id,
+                                mac_address,
+                                transport,
+                                connected: false,
+                            });
+                        }
                     }
                     Ok(())
                 },
@@ -506,13 +575,24 @@ mod win_impl {
             })?);
         }
 
-        // EnumerationCompleted: start emitting live connect transitions.
+        // EnumerationCompleted: reconcile any endpoints that disappeared while stopped,
+        // then start emitting live connect transitions.
         {
             let state = Arc::clone(&state);
+            let tx = tx.clone();
             let handler = TypedEventHandler::new(
                 move |_w: Ref<'_, DeviceWatcher>, _args: Ref<'_, IInspectable>| {
                     if let Ok(mut guard) = state.lock() {
                         guard.initial_done = true;
+                        for id in guard.prev_connected_before_restart.drain() {
+                            let mac_address = parse_mac_from_device_id(&id);
+                            let _ = tx.send(OsConnectionEvent {
+                                device_id: id,
+                                mac_address,
+                                transport,
+                                connected: false,
+                            });
+                        }
                     }
                     Ok(())
                 },
