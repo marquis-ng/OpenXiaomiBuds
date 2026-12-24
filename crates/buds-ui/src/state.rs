@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use buds_protocol::catalog::{CloudDeviceInfo, ProductCatalog};
+use buds_protocol::catalog::{CloudDeviceInfo, NoiseWearRequirement, ProductCatalog};
 use buds_protocol::commands::{config_id, is_writable_config, read_config_id_for};
 use buds_protocol::models::{
     AncDepthControl, BatterySnapshot, CommuteMode, CustomEqState, EqPreset, FindTarget,
@@ -189,6 +189,7 @@ pub struct AppState {
     pub eq_preset: EqPreset,
     pub custom_eq: Option<CustomEqState>,
     pub spatial: SpatialConfig,
+    pub virtual_surround: bool,
     pub spatial_audio_mode: SpatialAudioMode,
     pub scene: Option<SoundScene>,
     pub notification_sound: bool,
@@ -273,6 +274,7 @@ impl Default for AppState {
             eq_preset: EqPreset::Balanced,
             custom_eq: None,
             spatial: SpatialConfig::default(),
+            virtual_surround: false,
             spatial_audio_mode: SpatialAudioMode::Xiaomi,
             scene: None,
             notification_sound: false,
@@ -369,6 +371,7 @@ impl AppState {
         self.eq_preset = EqPreset::Balanced;
         self.custom_eq = None;
         self.spatial = SpatialConfig::default();
+        self.virtual_surround = false;
         self.spatial_audio_mode = SpatialAudioMode::Xiaomi;
         self.scene = None;
         self.notification_sound = false;
@@ -550,6 +553,50 @@ impl AppState {
             .unwrap_or(true)
     }
 
+    /// Returns `true` when enabling Dimensional/Spatial audio disables EQ on this model (L71 only).
+    pub fn spatial_blocks_eq(&self) -> bool {
+        self.cloud_device
+            .as_ref()
+            .is_some_and(CloudDeviceInfo::spatial_blocks_eq)
+    }
+
+    /// Returns `true` when this device model is affected by the 96 kHz spatial audio restriction.
+    pub fn spatial_blocked_by_96k(&self) -> bool {
+        self.cloud_device
+            .as_ref()
+            .is_some_and(CloudDeviceInfo::spatial_blocked_by_96k)
+    }
+
+    /// Returns `true` when 96 kHz is currently blocking Spatial Audio on this model.
+    pub fn is_96k_blocked_for_device(&self) -> bool {
+        self.bluetooth_96k_blocked && self.spatial_blocked_by_96k()
+    }
+
+    /// Supported Spatial Audio modes from cloud `func_id 2020`.
+    pub fn spatial_audio_modes(&self) -> Vec<SpatialAudioMode> {
+        self.cloud_device.as_ref().map_or_else(
+            || vec![SpatialAudioMode::Xiaomi, SpatialAudioMode::Dolby],
+            CloudDeviceInfo::spatial_audio_modes,
+        )
+    }
+
+    /// Wear-status requirement for ANC/Transparency changes on this model.
+    pub fn noise_wear_requirement(&self) -> NoiseWearRequirement {
+        let fw = self.firmware_left.or(self.firmware_right);
+        self.cloud_device
+            .as_ref()
+            .map_or(NoiseWearRequirement::BothEars, |d| {
+                d.noise_wear_requirement(fw)
+            })
+    }
+
+    /// Returns `true` when Adaptive ANC uses legacy `0x0B` level `3`/`2` instead of `0x0025`.
+    pub fn uses_legacy_adaptive_anc(&self) -> bool {
+        self.cloud_device
+            .as_ref()
+            .is_some_and(CloudDeviceInfo::uses_legacy_adaptive_anc)
+    }
+
     /// ANC depth control resolved from cloud `tws_gear`, falling back to standard 3-level buttons
     /// when uncataloged, or `None` when the model only exposes a single fixed ANC level.
     pub fn anc_depth_control(&self) -> Option<AncDepthControl> {
@@ -568,11 +615,11 @@ impl AppState {
     pub fn transparency_levels(&self) -> Vec<(u8, String)> {
         self.cloud_device
             .as_ref()
-            .and_then(CloudDeviceInfo::transparency_levels)
+            .and_then(|d| d.transparency_levels_for_fw(self.firmware_left.or(self.firmware_right)))
             .unwrap_or_else(standard_transparency_levels)
     }
 
-    /// EQ presets resolved from cloud `2016`/`2006` `extra_data` (including firmware-gated
+    /// EQ presets resolved from cloud `2006`/`2016` `extra_data` (including firmware-gated
     /// `ota_sound_effect` overrides), falling back to mainstream presets when uncataloged.
     pub fn eq_presets(&self) -> Vec<EqPreset> {
         let fw = self.firmware_left.or(self.firmware_right);

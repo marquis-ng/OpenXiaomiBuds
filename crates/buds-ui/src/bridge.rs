@@ -85,16 +85,10 @@ pub enum WorkerCommand {
         /// `Activate(scene)` activates a default `0x36` scene after enabling `0x1D`;
         /// `Clear` clears `0x36` (`[0x00]`) when turning Dimensional audio off.
         scene: SpatialSceneSync,
-        /// Clear `0x0024` (`VIRTUAL_SURROUND`) before enabling `0x001D`, restoring it if `0x001D` fails.
-        disable_virtual_surround: bool,
+        /// Enforce `0x004A` 96 kHz block check when enabling Spatial Audio on affected models.
+        check_96k_block: bool,
     },
-    SetVirtualSurround {
-        enabled: bool,
-        /// Previous `0x001D` spatial config to clear before enabling `0x0024`, and restore if `0x0024` fails.
-        restore_spatial: Option<SpatialConfig>,
-        /// Previous `0x0036` sound scene to restore alongside `restore_spatial` on failure or rejection.
-        restore_scene: Option<SoundScene>,
-    },
+    SetVirtualSurround(bool),
     SetSpatialAudioMode(SpatialAudioMode),
     SetScene(Option<SoundScene>),
     StartFitTest {
@@ -549,7 +543,7 @@ async fn run_worker_loop<F>(
                             WorkerCommand::SetEqPreset(_)
                             | WorkerCommand::ResetCustomEq
                             | WorkerCommand::SetSpatial { .. }
-                            | WorkerCommand::SetVirtualSurround { .. }
+                            | WorkerCommand::SetVirtualSurround(_)
                             | WorkerCommand::SetSpatialAudioMode(_) => {
                                 pending_eq_preview.clear();
                                 pending_eq_save.clear();
@@ -909,47 +903,6 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                 abort_stale_session(ctx, s).await;
                 return;
             }
-            // Send Dolby support handshake (0x0076) on connect for Dolby-capable models
-            // (cloud func_id 2020, or live RCSP verification of 0x0068 when offline).
-            let dolby_allowed = cloud_device
-                .as_ref()
-                .and_then(|d| d.allows_config(config_id::DOLBY_AUDIO_IS_SUPPORTED));
-            if dolby_allowed == Some(true)
-                || (dolby_allowed.is_none()
-                    && s.is_config_verified(config_id::DOLBY_AUDIO_SPATIAL_MODE))
-            {
-                read_and_emit(
-                    &mut s,
-                    generation,
-                    config_id::DOLBY_AUDIO_IS_SUPPORTED,
-                    on_msg,
-                )
-                .await;
-                if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
-                    abort_stale_session(ctx, s).await;
-                    return;
-                }
-                if s.is_config_verified(config_id::DOLBY_AUDIO_IS_SUPPORTED) {
-                    let _ = s
-                        .write_verified_config(config_id::DOLBY_AUDIO_IS_SUPPORTED, vec![0x01])
-                        .await;
-                    if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
-                        abort_stale_session(ctx, s).await;
-                        return;
-                    }
-                    read_and_emit(
-                        &mut s,
-                        generation,
-                        config_id::DOLBY_AUDIO_SPATIAL_MODE,
-                        on_msg,
-                    )
-                    .await;
-                }
-            }
-            if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
-                abort_stale_session(ctx, s).await;
-                return;
-            }
             on_msg(AppMessage::InitialProbeCompleted { generation });
             drain_session_events(generation, &mut ctx.evt_rx, on_msg);
             ctx.session = Some(s);
@@ -1087,10 +1040,22 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 } else {
                     false
                 };
-                if let Err(err) = s.write_verified_config(config_id, value).await {
-                    if peer_cleared && let Some(peer_id) = clear_peer {
-                        let _ = s.write_verified_config(peer_id, vec![1]).await;
-                    }
+                let write_res = s.write_verified_config(config_id, value.clone()).await;
+                let read_res = s.read_configs(&[config_id]).await;
+                let silently_rejected = write_res.is_ok()
+                    && value.first().copied() == Some(1)
+                    && read_res.as_ref().is_ok_and(|tlvs| {
+                        tlvs.iter().any(|tlv| {
+                            tlv.config_id == config_id && tlv.value.first().copied() == Some(0)
+                        })
+                    });
+                if (write_res.is_err() || silently_rejected)
+                    && peer_cleared
+                    && let Some(peer_id) = clear_peer
+                {
+                    let _ = s.write_verified_config(peer_id, vec![1]).await;
+                }
+                if let Err(err) = write_res {
                     let message = format_config_write_error(config_id, &err);
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
@@ -1100,7 +1065,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 if let Some(peer_id) = clear_peer {
                     read_and_emit(s, r#gen, peer_id, on_msg).await;
                 }
-                read_and_emit(s, r#gen, config_id, on_msg).await;
+                emit_read_result(config_id, r#gen, read_res, on_msg);
             }
         }
         WorkerCommand::SetVoiceDetection(mode) => {
@@ -1138,7 +1103,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         | WorkerCommand::SaveCustomEq(_)
         | WorkerCommand::ResetCustomEq
         | WorkerCommand::SetSpatial { .. }
-        | WorkerCommand::SetVirtualSurround { .. }
+        | WorkerCommand::SetVirtualSurround(_)
         | WorkerCommand::SetSpatialAudioMode(_)
         | WorkerCommand::SetScene(_)
         | WorkerCommand::RenameDevice { .. } => {
@@ -1266,40 +1231,12 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
         WorkerCommand::SetSpatial {
             config,
             scene,
-            disable_virtual_surround,
+            check_96k_block,
         } => {
-            apply_spatial_config(
-                s,
-                generation,
-                config,
-                scene,
-                disable_virtual_surround,
-                on_msg,
-            )
-            .await;
+            apply_spatial_config(s, generation, config, scene, check_96k_block, on_msg).await;
         }
-        WorkerCommand::SetVirtualSurround {
-            enabled,
-            restore_spatial,
-            restore_scene,
-        } => {
-            let spatial_cleared = if enabled && let Some(prev_spatial) = restore_spatial {
-                let off = prev_spatial
-                    .with_spatial_enabled(false)
-                    .with_virtual_surround(false);
-                let ok = s
-                    .write_verified_config(config_id::SPATIAL_AUDIO, vec![off.raw])
-                    .await
-                    .is_ok();
-                if ok && s.is_config_verified(config_id::SCENE_RENDERING) {
-                    let _ = s
-                        .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(None))
-                        .await;
-                }
-                ok
-            } else {
-                false
-            };
+        WorkerCommand::SetVirtualSurround(enabled) => {
+            // APK `DeviceConfigVirtualSurround` (`0x24`) is independent of `0x1D`/`0x1E` bit 4.
             let write_res = s
                 .write_verified_config(config_id::VIRTUAL_SURROUND, vec![u8::from(enabled)])
                 .await;
@@ -1316,23 +1253,6 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                     });
                 }
             }
-            let vs_rejected = write_res.is_err() || (enabled && actual_vs == Some(false));
-            if spatial_cleared
-                && vs_rejected
-                && let Some(prev_spatial) = restore_spatial
-            {
-                let _ = s
-                    .write_verified_config(config_id::SPATIAL_AUDIO, vec![prev_spatial.raw])
-                    .await;
-                if restore_scene.is_some() && s.is_config_verified(config_id::SCENE_RENDERING) {
-                    let _ = s
-                        .write_verified_config(
-                            config_id::SCENE_RENDERING,
-                            encode_scene_value(restore_scene),
-                        )
-                        .await;
-                }
-            }
             if let Err(err) = write_res {
                 on_msg(AppMessage::ErrorOccurred {
                     generation,
@@ -1347,17 +1267,6 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                     generation,
                     message: "Immersive sound couldn't be enabled (turn off LDAC or end any active call and try again).".to_string(),
                 });
-            }
-            if restore_spatial.is_some() {
-                let read_id = if s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
-                    config_id::SPATIAL_AUDIO_CONFIG
-                } else {
-                    config_id::SPATIAL_AUDIO
-                };
-                read_and_emit(s, generation, read_id, on_msg).await;
-                if s.is_config_verified(config_id::SCENE_RENDERING) {
-                    read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
-                }
             }
         }
         WorkerCommand::SetSpatialAudioMode(mode) => {
@@ -1423,11 +1332,12 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
     generation: u64,
     cfg: SpatialConfig,
     desired_scene: SpatialSceneSync,
-    disable_virtual_surround: bool,
+    check_96k_block: bool,
     on_msg: &F,
 ) {
-    // Refresh 0x004A (BLUETOOTH_INFO) before enabling Dimensional audio to catch 96 kHz blocks.
-    if cfg.spatial_enabled()
+    // Refresh 0x004A (BLUETOOTH_INFO) before enabling Dimensional audio on 96 kHz-restricted models.
+    if check_96k_block
+        && cfg.spatial_enabled()
         && s.is_config_verified(config_id::BLUETOOTH_INFO)
         && let Ok(tlvs) = s.read_configs(&[config_id::BLUETOOTH_INFO]).await
     {
@@ -1451,9 +1361,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
                 config_id::SPATIAL_AUDIO
             };
             read_and_emit(s, generation, read_id, on_msg).await;
-            if disable_virtual_surround {
-                read_and_emit(s, generation, config_id::VIRTUAL_SURROUND, on_msg).await;
-            }
+
             on_msg(AppMessage::ErrorOccurred {
                 generation,
                 message: "Dimensional audio isn't supported by this encoding format".to_string(),
@@ -1461,14 +1369,6 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             return;
         }
     }
-
-    let vs_cleared = if disable_virtual_surround {
-        s.write_verified_config(config_id::VIRTUAL_SURROUND, vec![0])
-            .await
-            .is_ok()
-    } else {
-        false
-    };
 
     let write_res = s
         .write_verified_config(config_id::SPATIAL_AUDIO, vec![cfg.raw])
@@ -1501,17 +1401,6 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
         if actual_spatial.is_some() {
             break;
         }
-    }
-
-    let spatial_rejected = write_res.is_err()
-        || (cfg.spatial_enabled() && actual_spatial.is_some_and(|a| !a.spatial_enabled()));
-    if vs_cleared && spatial_rejected {
-        let _ = s
-            .write_verified_config(config_id::VIRTUAL_SURROUND, vec![1])
-            .await;
-    }
-    if disable_virtual_surround {
-        read_and_emit(s, generation, config_id::VIRTUAL_SURROUND, on_msg).await;
     }
 
     // Keep 0x0036 (Scene rendering) in sync with Spatial audio: on multi-scene buds like
@@ -1551,13 +1440,6 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
                 "switch LDAC to 48 kHz (or off) and make sure earphones aren't in a call",
                 &err,
             ),
-            TransportError::RcspStatus { .. } if cfg.virtual_surround_enabled() => {
-                format_write_error(
-                    "enable Immersive sound",
-                    "turn off LDAC on your active audio source",
-                    &err,
-                )
-            }
             _ => format_write_error(
                 "update Dimensional audio",
                 "check that earphones are worn and not in a call",
@@ -1568,18 +1450,14 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             generation,
             message,
         });
-    } else if let Some(actual) = actual_spatial {
-        if cfg.spatial_enabled() && !actual.spatial_enabled() {
-            on_msg(AppMessage::ErrorOccurred {
-                generation,
-                message: "Dimensional audio isn't supported by this encoding format".to_string(),
-            });
-        } else if cfg.virtual_surround_enabled() && !actual.virtual_surround_enabled() {
-            on_msg(AppMessage::ErrorOccurred {
-                generation,
-                message: "Immersive sound doesn't work while LDAC is active.".to_string(),
-            });
-        }
+    } else if let Some(actual) = actual_spatial
+        && cfg.spatial_enabled()
+        && !actual.spatial_enabled()
+    {
+        on_msg(AppMessage::ErrorOccurred {
+            generation,
+            message: "Dimensional audio isn't supported by this encoding format".to_string(),
+        });
     }
 }
 

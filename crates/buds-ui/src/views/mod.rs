@@ -20,6 +20,7 @@ use crate::state::{
     DeviceImageState, SavedWindowPlacement, app_data_dir, save_last_device_id, save_ui_prefs,
 };
 use crate::tray::TrayController;
+use buds_protocol::catalog::NoiseWearRequirement;
 use buds_protocol::commands::{
     DEFAULT_CUSTOM_EQ_FREQS_HZ, DEFAULT_CUSTOM_EQ_GAIN_BOUND, MAX_DEVICE_NAME_BYTES, config_id,
     encode_set_gesture_noise_cycle_value, encode_set_gesture_value,
@@ -32,7 +33,7 @@ use buds_protocol::commands::{
 use buds_protocol::models::{
     BatterySnapshot, CommuteMode, CustomEqState, EqBand, EqPreset, FindTarget, GestureActionValue,
     GestureSide, NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig,
-    WearStatus,
+    VoiceDetectionMode, WearStatus,
 };
 use buds_transport::PairedDevice;
 use windows_reactor::{
@@ -534,9 +535,16 @@ fn default_custom_eq() -> CustomEqState {
     }
 }
 
-fn noise_mode_wear_warning(mode: NoiseMode, w: WearStatus) -> Option<&'static str> {
-    match mode {
-        NoiseMode::Anc => {
+fn noise_mode_wear_warning(
+    mode: NoiseMode,
+    w: WearStatus,
+    req: NoiseWearRequirement,
+) -> Option<&'static str> {
+    if mode == NoiseMode::Off || req == NoiseWearRequirement::None {
+        return None;
+    }
+    match (mode, req) {
+        (NoiseMode::Anc, NoiseWearRequirement::BothEars) => {
             if !w.any_worn() {
                 Some("Put in your earphones")
             } else if !w.both_worn() {
@@ -545,13 +553,13 @@ fn noise_mode_wear_warning(mode: NoiseMode, w: WearStatus) -> Option<&'static st
                 None
             }
         }
-        NoiseMode::Transparency => (!w.any_worn()).then_some("Put in your earphones"),
-        NoiseMode::Off => None,
+        (NoiseMode::Anc, NoiseWearRequirement::OneEar)
+        | (
+            NoiseMode::Transparency,
+            NoiseWearRequirement::OneEar | NoiseWearRequirement::BothEars,
+        ) => (!w.any_worn()).then_some("Put in your earphones"),
+        (NoiseMode::Off, _) | (_, NoiseWearRequirement::None) => None,
     }
-}
-
-fn bool_config_requires_both_worn(id: u16) -> bool {
-    id == config_id::PERSONALIZED_ANC
 }
 
 type PendingOsConnUpdate = (String, Option<u64>, buds_transport::TransportKind, bool);
@@ -1085,11 +1093,9 @@ impl BudsDashboard {
                 if !self.can_switch_noise_mode() || mode == self.state.noise_mode {
                     return;
                 }
-                if let Some(warning) = self
-                    .state
-                    .wear_status
-                    .and_then(|w| noise_mode_wear_warning(mode, w))
-                {
+                if let Some(warning) = self.state.wear_status.and_then(|w| {
+                    noise_mode_wear_warning(mode, w, self.state.noise_wear_requirement())
+                }) {
                     self.show_banner(ctx, BannerSeverity::Warning, warning);
                     return;
                 }
@@ -1117,12 +1123,10 @@ impl BudsDashboard {
                 {
                     return;
                 }
-                if let Some(warning) = self
-                    .state
-                    .wear_status
-                    .and_then(|w| noise_mode_wear_warning(mode, w))
-                {
-                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                if let Some(warning) = self.state.wear_status.and_then(|w| {
+                    noise_mode_wear_warning(mode, w, self.state.noise_wear_requirement())
+                }) {
+                    self.state.slider_revert_gen = self.state.slider_revert_gen.wrapping_add(1);
                     self.show_banner(ctx, BannerSeverity::Warning, warning);
                     return;
                 }
@@ -1135,19 +1139,27 @@ impl BudsDashboard {
                 config_id: id,
                 enabled,
             } => {
-                if !self.state.can_write_config(id) {
+                let is_legacy_auto_noise =
+                    id == config_id::AUTO_NOISE && self.state.uses_legacy_adaptive_anc();
+                let write_gate = if is_legacy_auto_noise {
+                    config_id::NOISE_LEVEL
+                } else {
+                    id
+                };
+                if !self.state.can_write_config(write_gate) {
                     return;
                 }
-                if enabled
-                    && bool_config_requires_both_worn(id)
-                    && self.state.wear_status.is_some_and(|w| !w.both_worn())
+                if is_legacy_auto_noise
+                    && let Some(warning) = self.state.wear_status.and_then(|w| {
+                        noise_mode_wear_warning(
+                            NoiseMode::Anc,
+                            w,
+                            self.state.noise_wear_requirement(),
+                        )
+                    })
                 {
                     self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
-                    self.show_banner(
-                        ctx,
-                        BannerSeverity::Warning,
-                        "Put in both earphones to be able to use this feature",
-                    );
+                    self.show_banner(ctx, BannerSeverity::Warning, warning);
                     return;
                 }
                 let Some(slot) = self.state.bool_config_mut(id) else {
@@ -1172,11 +1184,29 @@ impl BudsDashboard {
                         None
                     };
                 self.clear_banner();
-                self.send_worker(WorkerCommand::WriteConfig {
-                    config_id: id,
-                    value: vec![u8::from(enabled)],
-                    clear_peer,
-                });
+                if is_legacy_auto_noise {
+                    // APK `NoiseReductionVM.isAutoNoiseForOldStyle()` toggles Adaptive ANC via
+                    // `0x0B` level `3` (on) / `2` (off) instead of `0x0025`.
+                    if let Some(peer_id) = clear_peer {
+                        self.send_worker(WorkerCommand::WriteConfig {
+                            config_id: peer_id,
+                            value: vec![0],
+                            clear_peer: None,
+                        });
+                    }
+                    let level = if enabled { 3 } else { 2 };
+                    self.state.set_noise_level_for_mode(NoiseMode::Anc, level);
+                    self.send_worker(WorkerCommand::SetNoiseLevel {
+                        mode: NoiseMode::Anc,
+                        level,
+                    });
+                } else {
+                    self.send_worker(WorkerCommand::WriteConfig {
+                        config_id: id,
+                        value: vec![u8::from(enabled)],
+                        clear_peer,
+                    });
+                }
             }
             AppMessage::SetCommuteMode(mode) => {
                 if !self.state.can_write_config(config_id::COMMUTING_IMMERSE)
@@ -1225,6 +1255,21 @@ impl BudsDashboard {
                 if !self.state.can_write_config(config_id::VOICE_DETECTION)
                     || mode == self.state.voice_detection
                 {
+                    return;
+                }
+                // APK blocks enabling Voice Detection when only a single earbud is worn.
+                if mode != VoiceDetectionMode::Off
+                    && self
+                        .state
+                        .wear_status
+                        .is_some_and(|w| w.any_worn() && !w.both_worn())
+                {
+                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                    self.show_banner(
+                        ctx,
+                        BannerSeverity::Warning,
+                        "Put in both earphones to be able to use this feature",
+                    );
                     return;
                 }
                 self.state.voice_detection = mode;
@@ -1488,7 +1533,7 @@ impl BudsDashboard {
                     || (preset == EqPreset::Balanced
                         && self.state.eq_preset == EqPreset::BalancedAlt);
                 if !self.state.can_write_config(config_id::EQ_PRESET)
-                    || self.state.spatial.spatial_enabled()
+                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
                     || same_preset
                 {
                     return;
@@ -1501,7 +1546,7 @@ impl BudsDashboard {
             AppMessage::SetCustomEqBand { index, gain_db } => {
                 if !self.state.can_write_config(config_id::CUSTOM_EQ)
                     || self.state.custom_eq.is_none()
-                    || self.state.spatial.spatial_enabled()
+                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
                     || self.state.eq_preset != EqPreset::Personalized
                 {
                     return;
@@ -1528,7 +1573,8 @@ impl BudsDashboard {
             }
             AppMessage::RequestResetCustomEq => {
                 if !self.state.can_write_config(config_id::CUSTOM_EQ)
-                    || self.state.spatial.spatial_enabled()
+                    || self.state.custom_eq.is_none()
+                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
                     || self.state.eq_preset != EqPreset::Personalized
                 {
                     return;
@@ -1537,7 +1583,8 @@ impl BudsDashboard {
             }
             AppMessage::ResetCustomEq => {
                 if !self.state.can_write_config(config_id::CUSTOM_EQ)
-                    || self.state.spatial.spatial_enabled()
+                    || self.state.custom_eq.is_none()
+                    || (self.state.spatial.spatial_enabled() && self.state.spatial_blocks_eq())
                     || self.state.eq_preset != EqPreset::Personalized
                 {
                     return;
@@ -1558,7 +1605,7 @@ impl BudsDashboard {
                 {
                     return;
                 }
-                if enabled && self.state.bluetooth_96k_blocked {
+                if enabled && self.state.is_96k_blocked_for_device() {
                     self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
                     self.show_banner(
                         ctx,
@@ -1567,13 +1614,7 @@ impl BudsDashboard {
                     );
                     return;
                 }
-                let mut next = self.state.spatial.with_spatial_enabled(enabled);
-                let disable_virtual_surround = if enabled && next.virtual_surround_enabled() {
-                    next = next.with_virtual_surround(false);
-                    self.state.can_write_config(config_id::VIRTUAL_SURROUND)
-                } else {
-                    false
-                };
+                let next = self.state.spatial.with_spatial_enabled(enabled);
                 self.state.spatial = next;
                 let scene = if enabled {
                     if self.state.spatial_audio_mode == SpatialAudioMode::Xiaomi
@@ -1593,7 +1634,7 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::SetSpatial {
                     config: next,
                     scene,
-                    disable_virtual_surround,
+                    check_96k_block: enabled && self.state.spatial_blocked_by_96k(),
                 });
             }
             AppMessage::SetSpatialAudioMode(mode) => {
@@ -1618,7 +1659,6 @@ impl BudsDashboard {
                 if !self.state.supports_head_tracking()
                     || !self.state.spatial.spatial_enabled()
                     || self.state.spatial_audio_mode != SpatialAudioMode::Xiaomi
-                    || self.state.bluetooth_96k_blocked
                 {
                     self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
                     return;
@@ -1629,44 +1669,25 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::SetSpatial {
                     config: next,
                     scene: SpatialSceneSync::Unchanged,
-                    disable_virtual_surround: false,
+                    check_96k_block: false,
                 });
             }
             AppMessage::SetVirtualSurround(enabled) => {
                 let enabled = *enabled;
                 if !self.state.can_write_config(config_id::VIRTUAL_SURROUND)
-                    || enabled == self.state.spatial.virtual_surround_enabled()
+                    || enabled == self.state.virtual_surround
                 {
                     return;
                 }
-                let (restore_spatial, restore_scene) = if enabled
-                    && self.state.spatial.spatial_enabled()
-                    && self.state.can_write_config(config_id::SPATIAL_AUDIO)
-                {
-                    let prev_spatial = self.state.spatial;
-                    let prev_scene = self.state.scene;
-                    self.state.spatial = prev_spatial
-                        .with_spatial_enabled(false)
-                        .with_virtual_surround(true);
-                    self.state.scene = None;
-                    (Some(prev_spatial), prev_scene)
-                } else {
-                    self.state.spatial = self.state.spatial.with_virtual_surround(enabled);
-                    (None, None)
-                };
+                self.state.virtual_surround = enabled;
                 self.clear_banner();
-                self.send_worker(WorkerCommand::SetVirtualSurround {
-                    enabled,
-                    restore_spatial,
-                    restore_scene,
-                });
+                self.send_worker(WorkerCommand::SetVirtualSurround(enabled));
             }
             AppMessage::SetScene(scene) => {
                 let scene = *scene;
                 if !self.state.can_write_config(config_id::SCENE_RENDERING)
                     || !self.state.spatial.spatial_enabled()
                     || self.state.spatial_audio_mode != SpatialAudioMode::Xiaomi
-                    || self.state.bluetooth_96k_blocked
                     || scene == self.state.scene
                 {
                     return;
@@ -2721,6 +2742,9 @@ fn apply_config_update(
                     && (!dragging_noise || mode_changed)
                 {
                     state.set_noise_level_for_mode(mode, lvl);
+                    if mode == NoiseMode::Anc && state.uses_legacy_adaptive_anc() {
+                        state.auto_noise = lvl == 3;
+                    }
                 }
             }
         }
@@ -2776,9 +2800,13 @@ fn apply_config_update(
         }
         config_id::COMMUTING_IMMERSE if !val.is_empty() => {
             if let Some((mode, cause)) = parse_commute_mode_with_cause(val) {
-                let prev = state.commute_mode;
+                let prev_mode = state.commute_mode;
                 state.commute_mode = mode;
-                if mode == CommuteMode::Off && prev != CommuteMode::Off && cause == Some(0) {
+                if state.initial_probe_done
+                    && prev_mode != CommuteMode::Off
+                    && mode == CommuteMode::Off
+                    && cause == Some(0)
+                {
                     notice = Some("Noise cancellation mode changed. Immersive commute is off.");
                 }
             }
@@ -2794,21 +2822,13 @@ fn apply_config_update(
             }
         }
         config_id::SPATIAL_AUDIO_CONFIG | config_id::SPATIAL_AUDIO if !val.is_empty() => {
-            let prev_vs = state.spatial.virtual_surround_enabled();
-            let mut next = SpatialConfig::from_raw(val[0]);
-            if state
-                .verified_configs
-                .contains(&config_id::VIRTUAL_SURROUND)
-            {
-                next = next.with_virtual_surround(prev_vs);
-            }
-            state.spatial = next;
+            state.spatial = SpatialConfig::from_raw(val[0]);
             if !state.spatial.spatial_enabled() {
                 state.scene = None;
             }
         }
         config_id::VIRTUAL_SURROUND if !val.is_empty() => {
-            state.spatial = state.spatial.with_virtual_surround(val[0] != 0);
+            state.virtual_surround = val[0] != 0;
         }
         config_id::SCENE_RENDERING => {
             if let Some(scene) = parse_scene_value(val) {

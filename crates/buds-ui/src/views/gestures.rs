@@ -19,10 +19,11 @@ use super::{
     section_header, settings_card_group,
 };
 
+use crate::state::{AppMessage, AppState};
+
 /// Uniform width for all gesture `ComboBox`es so longer labels like `"Noise cancellation"` and
 /// `"Previous/next song"` align identically with shorter labels like `"None"`.
 const GESTURE_COMBOBOX_WIDTH: f64 = 188.0;
-use crate::state::{AppMessage, AppState};
 
 pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> TabBody {
     if !state.is_connected() {
@@ -136,7 +137,10 @@ fn render_side_panel(
                 .as_ref()
                 .and_then(|d| d.gesture_allowed_actions(gesture));
             gesture_rows.push(group_row(
-                format!("gesture-row-{}-{side_key}", gesture as u8),
+                format!(
+                    "gesture-row-{}-{side_key}-{}",
+                    gesture as u8, state.toggle_revert_gen
+                ),
                 gesture_row(
                     *entry,
                     side,

@@ -82,7 +82,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             }));
 
         rows.push(keyed(
-            "settings-voice-detection",
+            format!("settings-voice-detection-{}", state.toggle_revert_gen),
             settings_card(settings_icon_row(
                 glyphs::VOICE_DETECTION,
                 "Voice detection",

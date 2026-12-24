@@ -636,6 +636,8 @@ fn show_context_menu(tray_hwnd: HWND, shared: &Arc<TrayShared>) {
             unsafe {
                 let _ = PostMessageW(Some(main_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
+        } else {
+            should_destroy = true;
         }
     }
 

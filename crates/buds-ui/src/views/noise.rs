@@ -87,7 +87,12 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             ));
         }
 
-        if state.can_write_config(config_id::AUTO_NOISE) {
+        let can_auto_noise = if state.uses_legacy_adaptive_anc() {
+            state.can_write_config(config_id::NOISE_LEVEL)
+        } else {
+            state.can_write_config(config_id::AUTO_NOISE)
+        };
+        if can_auto_noise {
             rows.push(keyed(
                 format!("anc-adaptive-{}", state.toggle_revert_gen),
                 settings_toggle_row(

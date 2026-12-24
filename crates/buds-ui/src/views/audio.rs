@@ -56,7 +56,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             .position(|p| p.label() == active_preset.label());
         let callback_presets = preset_vec;
 
-        let spatial_blocks_eq = state.spatial.spatial_enabled();
+        let spatial_blocks_eq = state.spatial.spatial_enabled() && state.spatial_blocks_eq();
         let eq_enabled = !spatial_blocks_eq;
 
         let combo = ComboBox::new()
@@ -85,8 +85,12 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             combo,
         );
 
-        // Always wrap in a keyed group so toggling Custom EQ never remounts preset_row/ComboBox.
-        let mut eq_card_rows: Vec<GroupRow> = vec![group_row("eq-preset-row", preset_row)];
+        // Always wrap in a keyed group so toggling Custom EQ never remounts preset_row/ComboBox,
+        // while still remounting on `toggle_revert_gen` if firmware rejects a preset change.
+        let mut eq_card_rows: Vec<GroupRow> = vec![group_row(
+            format!("eq-preset-row-{}", state.toggle_revert_gen),
+            preset_row,
+        )];
         if active_preset == EqPreset::Personalized && state.can_write_config(config_id::CUSTOM_EQ) {
             let eq_ready = eq_enabled && state.custom_eq.is_some();
             eq_card_rows.push(group_row(
@@ -118,7 +122,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                 glyphs::SURROUND,
                 "Immersive sound",
                 "Increases ambience when watching movies. This feature doesn't work with LDAC.",
-                state.spatial.virtual_surround_enabled(),
+                state.virtual_surround,
                 true,
                 ctx.callback(AppMessage::SetVirtualSurround),
             ),
@@ -142,8 +146,12 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     let spatial_on = state.spatial.spatial_enabled();
     let is_xiaomi_mode = state.spatial_audio_mode == SpatialAudioMode::Xiaomi;
 
-    if spatial_on && state.can_write_config(config_id::DOLBY_AUDIO_SPATIAL_MODE) {
-        let modes = [SpatialAudioMode::Xiaomi, SpatialAudioMode::Dolby];
+    let mut modes = state.spatial_audio_modes();
+    if spatial_on && modes.len() > 1 && state.can_write_config(config_id::DOLBY_AUDIO_SPATIAL_MODE)
+    {
+        if !modes.contains(&state.spatial_audio_mode) {
+            modes.push(state.spatial_audio_mode);
+        }
         let mode_labels: Vec<String> = modes.iter().map(|m| m.label().to_string()).collect();
         let mode_idx = modes.iter().position(|&m| m == state.spatial_audio_mode);
         let mode_combo = ComboBox::new()
@@ -159,7 +167,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             }));
 
         rows.push(keyed(
-            "audio-spatial-mode",
+            format!("audio-spatial-mode-{}", state.toggle_revert_gen),
             settings_card(settings_icon_row(
                 glyphs::AUDIO_MODE,
                 "Audio mode",
@@ -178,7 +186,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                 "Track head movement",
                 "Experience enhanced sense of space and direction for supported audio and video",
                 state.spatial.head_tracking_enabled(),
-                !state.bluetooth_96k_blocked,
+                true,
                 ctx.callback(AppMessage::SetHeadTracking),
             ),
         ));
@@ -195,7 +203,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                         &format!("scene-{}", scene as u8),
                         label,
                         state.scene == Some(scene),
-                        !state.bluetooth_96k_blocked,
+                        true,
                         i32::try_from(idx).unwrap_or(0),
                         ctx.message(AppMessage::SetScene(Some(scene))),
                     )
@@ -239,7 +247,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
             settings_option_card(
                 "Scene rendering",
                 "Adjust the equalizer independently depending on the situation",
-                !state.bluetooth_96k_blocked,
+                true,
                 scene_content,
             ),
         ));
@@ -528,7 +536,11 @@ fn push_eq_band_cells(
     ctx: &mut ViewContext<BudsDashboard>,
 ) {
     let freq_text = if band.freq_hz >= 1000 {
-        format!("{}k", band.freq_hz / 1000)
+        if band.freq_hz.is_multiple_of(1000) {
+            format!("{}k", band.freq_hz / 1000)
+        } else {
+            format!("{:.1}k", f64::from(band.freq_hz) / 1000.0)
+        }
     } else {
         format!("{}", band.freq_hz)
     };
