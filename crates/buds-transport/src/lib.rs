@@ -1,7 +1,7 @@
 //! Windows Bluetooth transport layer and authenticated RCSP session controller.
 //!
 //! Transport preference:
-//! - Primary: BLE GATT (`0000AF00`, `AF05`/`AF06` fallback `AF07`/`AF08`) with raw auth.
+//! - Primary: BLE GATT (`0000AF00`, `AF07`/`AF08` fallback `AF05`/`AF06`) with raw auth.
 //! - Fallback: Classic RFCOMM/SPP (`0xFD2D` → Xiaomi SPP → standard SPP) with `0x50`/`0x51` auth.
 //! - Passive discovery: BLE Fast Connect advertisement watcher (`Passive` mode, AD sections `0x16` and `0xFF`).
 

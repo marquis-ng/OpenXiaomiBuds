@@ -1,6 +1,6 @@
 //! Passive `WinRT` `BluetoothLEAdvertisementWatcher` for Xiaomi Fast Connect adverts:
 //! - AD type `0x16` Service Data (`0xFD2D`, `[0x2D, 0xFD]` prefix)
-//! - AD type `0xFF` Manufacturer Specific Data (`[0xFF, 0xFF, 0x16, 0x01]` prefix)
+//! - AD type `0xFF` Manufacturer Specific Data (`[cid_hi, cid_lo, 0x16|0x17, 0x01]` prefix)
 //!
 //! Runs on a dedicated MTA thread (`windows_core::init_mta()`) so it never interferes
 //! with the `WinUI` 3 STA UI thread, and automatically re-arms after Sleep/Wake or
@@ -147,8 +147,7 @@ impl PassiveAdvertWatcher {
                                 if reader.ReadBytes(&mut bytes).is_err() {
                                     continue;
                                 }
-                                if bytes[0] == 0xFF
-                                    && bytes[1] == 0xFF
+                                if u16::from_be_bytes([bytes[0], bytes[1]]) != 0x038F
                                     && matches!(bytes[2], 0x16 | 0x17)
                                     && bytes[3] == 0x01
                                     && let Ok(parsed) =

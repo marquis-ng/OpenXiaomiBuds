@@ -17,7 +17,7 @@ An **unofficial**, open-source, pure-Rust **Windows 10/11 WinUI 3** desktop comp
 | Crate | Role | Platforms |
 |---|---|---|
 | `crates/buds-protocol` | OS-agnostic RCSP (`FE DC BA ... EF`) frame codec, TLV parsers, 8-round authentication cipher `T(R)`, BLE/SPP auth state machines, `0xFD2D` and `0xFF` passive advertisement parsers, cloud product catalog parser, and write-safety allowlist | All OS |
-| `crates/buds-transport` | Windows WinRT BLE GATT primary transport (`0xAF00`, `AF05`/`AF06` fallback `AF07`/`AF08`), WinRT RFCOMM/SPP fallback (`0xFD2D` → Xiaomi SPP → standard SPP), passive `0xFD2D`/`0xFF` advertisement watcher, OS Bluetooth connection watcher, and authenticated single-in-flight `BudsSession` with read-before-write enforcement | Windows (trait compiles cross-platform) |
+| `crates/buds-transport` | Windows WinRT BLE GATT primary transport (`0xAF00`, `AF07`/`AF08` fallback `AF05`/`AF06`), WinRT RFCOMM/SPP fallback (`0xFD2D` → Xiaomi SPP → standard SPP), passive `0xFD2D`/`0xFF` advertisement watcher, OS Bluetooth connection watcher, and authenticated single-in-flight `BudsSession` with read-before-write enforcement | Windows (stubs compile cross-platform) |
 | `crates/buds-ui` | Native Windows 10/11 **WinUI 3** (`OpenXiaomiBuds.exe`, `windows-reactor 0.101.0`, `Mica` backdrop, Fluent `CardBackground` sections, WinHTTP cloud catalog/artwork cache, minimal Win32 system tray & global hotkey, WinRT Toast notifications, embedded multi-resolution Fluent icon) | Windows |
 
 ## Safety & Scope Boundaries

@@ -70,6 +70,29 @@ fn random_challenge() -> Result<[u8; 16], TransportError> {
     Ok(challenge)
 }
 
+/// Runs a synchronous transport call using `tokio::task::block_in_place` on multi-threaded
+/// runtimes and inline on `current_thread` runtimes (avoiding Tokio's `block_in_place` panic).
+fn run_blocking<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let is_multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if is_multi_thread {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+fn is_transient_ble_connect_err(err: &TransportError) -> bool {
+    match err {
+        TransportError::Timeout(_) => true,
+        TransportError::GattStatus(status) => status == "Unreachable",
+        _ => false,
+    }
+}
+
 enum SessionLink {
     Ble(BleGattLink),
     Spp(SppSessionLink),
@@ -77,7 +100,7 @@ enum SessionLink {
 
 impl SessionLink {
     fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), TransportError> {
-        tokio::task::block_in_place(|| match self {
+        run_blocking(|| match self {
             Self::Ble(link) => link.write_with_timeout(data, timeout),
             Self::Spp(link) => link.write_with_timeout(data, timeout),
         })
@@ -91,7 +114,7 @@ impl SessionLink {
     }
 
     fn close(self) {
-        tokio::task::block_in_place(|| match self {
+        run_blocking(|| match self {
             Self::Ble(link) => link.close(),
             Self::Spp(link) => link.close(),
         });
@@ -125,10 +148,12 @@ impl BudsSession {
     ) -> Result<(Self, TargetInfo), TransportError> {
         // Prefer a live advertising BLE address when known, or fall back to the paired BLE ID.
         let mut ble_err = None;
+        let mut ble_retried = false;
         if let Some(ble_addr) = device.ble_address {
-            match Self::connect_ble_address(ble_addr, events_tx.clone()).await {
+            match Self::connect_ble_address_inner(ble_addr, events_tx.clone(), true).await {
                 Ok(ready) => return Ok(ready),
-                Err(err) => {
+                Err((err, did_retry)) => {
+                    ble_retried |= did_retry;
                     tracing::warn!(%err, "BLE GATT connect by live address failed");
                     ble_err = Some(err);
                 }
@@ -137,9 +162,9 @@ impl BudsSession {
         let skip_dup_ble_id = device.ble_address.is_some()
             && device.ble_id.as_deref().and_then(parse_mac_from_device_id) == device.ble_address;
         if !skip_dup_ble_id && let Some(ble_id) = &device.ble_id {
-            match Self::connect_ble(ble_id, events_tx.clone()).await {
+            match Self::connect_ble_inner(ble_id, events_tx.clone(), !ble_retried).await {
                 Ok(ready) => return Ok(ready),
-                Err(err) => {
+                Err((err, _)) => {
                     tracing::warn!(%err, "BLE GATT connect by paired ID failed; trying Classic SPP fallback");
                     ble_err = Some(err);
                 }
@@ -173,11 +198,39 @@ impl BudsSession {
         device_id: &str,
         events_tx: mpsc::UnboundedSender<SessionEvent>,
     ) -> Result<(Self, TargetInfo), TransportError> {
-        let dev_id = device_id.to_owned();
-        let (link, rx) = tokio::task::spawn_blocking(move || BleGattLink::connect_by_id(&dev_id))
+        Self::connect_ble_inner(device_id, events_tx, true)
             .await
-            .map_err(|e| TransportError::Platform(e.to_string()))??;
-        Self::finish_ble_handshake(link, rx, events_tx).await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn connect_ble_inner(
+        device_id: &str,
+        events_tx: mpsc::UnboundedSender<SessionEvent>,
+        allow_retry: bool,
+    ) -> Result<(Self, TargetInfo), (TransportError, bool)> {
+        // Retry once on transient unreachable/timeout WinRT GATT connect failures.
+        let dev_id = device_id.to_owned();
+        let first = tokio::task::spawn_blocking(move || BleGattLink::connect_by_id(&dev_id))
+            .await
+            .map_err(|e| (TransportError::Platform(e.to_string()), false))?;
+        let (link, rx, did_retry) = match first {
+            Ok(ok) => (ok.0, ok.1, false),
+            Err(err) if allow_retry && is_transient_ble_connect_err(&err) => {
+                tracing::warn!(%err, "transient BLE GATT connect error; retrying once");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let dev_id = device_id.to_owned();
+                let second =
+                    tokio::task::spawn_blocking(move || BleGattLink::connect_by_id(&dev_id))
+                        .await
+                        .map_err(|e| (TransportError::Platform(e.to_string()), true))?
+                        .map_err(|e| (e, true))?;
+                (second.0, second.1, true)
+            }
+            Err(err) => return Err((err, false)),
+        };
+        Self::finish_ble_handshake(link, rx, events_tx)
+            .await
+            .map_err(|e| (e, did_retry))
     }
 
     /// Connects over BLE GATT (`0xAF00`) directly to a live 48-bit BLE address.
@@ -185,11 +238,38 @@ impl BudsSession {
         ble_address: u64,
         events_tx: mpsc::UnboundedSender<SessionEvent>,
     ) -> Result<(Self, TargetInfo), TransportError> {
-        let (link, rx) =
+        Self::connect_ble_address_inner(ble_address, events_tx, true)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn connect_ble_address_inner(
+        ble_address: u64,
+        events_tx: mpsc::UnboundedSender<SessionEvent>,
+        allow_retry: bool,
+    ) -> Result<(Self, TargetInfo), (TransportError, bool)> {
+        let first =
             tokio::task::spawn_blocking(move || BleGattLink::connect_by_address(ble_address))
                 .await
-                .map_err(|e| TransportError::Platform(e.to_string()))??;
-        Self::finish_ble_handshake(link, rx, events_tx).await
+                .map_err(|e| (TransportError::Platform(e.to_string()), false))?;
+        let (link, rx, did_retry) = match first {
+            Ok(ok) => (ok.0, ok.1, false),
+            Err(err) if allow_retry && is_transient_ble_connect_err(&err) => {
+                tracing::warn!(%err, "transient BLE GATT address connect error; retrying once");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let second = tokio::task::spawn_blocking(move || {
+                    BleGattLink::connect_by_address(ble_address)
+                })
+                .await
+                .map_err(|e| (TransportError::Platform(e.to_string()), true))?
+                .map_err(|e| (e, true))?;
+                (second.0, second.1, true)
+            }
+            Err(err) => return Err((err, false)),
+        };
+        Self::finish_ble_handshake(link, rx, events_tx)
+            .await
+            .map_err(|e| (e, did_retry))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -202,7 +282,7 @@ impl BudsSession {
         let mut first_msg = auth.start();
 
         // Wait 500 ms after CCCD readiness before the first BLE raw auth write,
-        // then retry up to 3 attempts, 3 seconds apart.
+        // then retry up to 3 attempts with a 3 s per-attempt timeout.
         tokio::time::sleep(BLE_AUTH_INITIAL_DELAY).await;
         let mut authenticated = false;
         let mut last_err: Option<TransportError> = None;
@@ -210,7 +290,7 @@ impl BudsSession {
             if attempt > 1 {
                 while rx.try_recv().is_ok() {}
             }
-            if let Err(err) = tokio::task::block_in_place(|| link.write(&first_msg)) {
+            if let Err(err) = run_blocking(|| link.write(&first_msg)) {
                 last_err = Some(err);
                 break;
             }
@@ -226,7 +306,7 @@ impl BudsSession {
                 match tokio::time::timeout(remaining, rx.recv()).await {
                     Ok(Some(bytes)) => match auth.on_notify(&bytes) {
                         Ok(BleAuthAction::SendRaw(reply)) => {
-                            if let Err(err) = tokio::task::block_in_place(|| link.write(&reply)) {
+                            if let Err(err) = run_blocking(|| link.write(&reply)) {
                                 last_err = Some(err);
                                 protocol_error = true;
                                 break;
@@ -245,7 +325,7 @@ impl BudsSession {
                         }
                     },
                     Ok(None) => {
-                        tokio::task::block_in_place(|| link.close());
+                        run_blocking(|| link.close());
                         return Err(TransportError::Closed);
                     }
                     Err(_) => break,
@@ -267,7 +347,7 @@ impl BudsSession {
         }
 
         if !authenticated {
-            tokio::task::block_in_place(|| link.close());
+            run_blocking(|| link.close());
             return Err(last_err.unwrap_or(TransportError::Protocol(
                 buds_protocol::ProtocolError::AuthFailed("exhausted 3 BLE auth attempts"),
             )));
@@ -341,8 +421,8 @@ impl BudsSession {
         let first_frame = auth.start();
         let first_encoded = first_frame.encode();
 
-        if let Err(err) = tokio::task::block_in_place(|| link.write(&first_encoded)) {
-            tokio::task::block_in_place(|| link.close());
+        if let Err(err) = run_blocking(|| link.write(&first_encoded)) {
+            run_blocking(|| link.close());
             return Err(err);
         }
 
@@ -382,9 +462,7 @@ impl BudsSession {
                         match auth.on_frame(&frame) {
                             Ok(SppAuthAction::SendFrame(reply)) => {
                                 let encoded = reply.encode();
-                                if let Err(err) =
-                                    tokio::task::block_in_place(|| link.write(&encoded))
-                                {
+                                if let Err(err) = run_blocking(|| link.write(&encoded)) {
                                     auth_err = Some(err);
                                     break;
                                 }
@@ -410,7 +488,7 @@ impl BudsSession {
                                 reason,
                             }) => {
                                 // Transmit `0x51 pairResult=1` (or `0x51` ACK), then close channel.
-                                let _ = tokio::task::block_in_place(|| {
+                                let _ = run_blocking(|| {
                                     link.write_with_timeout(
                                         &reply.encode(),
                                         Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
@@ -432,7 +510,7 @@ impl BudsSession {
                             }
                             Ok(SppAuthAction::Authenticated(reply)) => {
                                 if let Some(ack) = reply {
-                                    let _ = tokio::task::block_in_place(|| {
+                                    let _ = run_blocking(|| {
                                         link.write_with_timeout(
                                             &ack.encode(),
                                             Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
@@ -455,7 +533,7 @@ impl BudsSession {
                     }
                 }
                 Ok(None) => {
-                    tokio::task::block_in_place(|| link.close());
+                    run_blocking(|| link.close());
                     return Err(TransportError::Closed);
                 }
                 Err(_) => {
@@ -474,9 +552,7 @@ impl BudsSession {
                                 resend = cmd.resends,
                                 "SPP auth command timed out; resending same packet"
                             );
-                            if let Err(err) =
-                                tokio::task::block_in_place(|| link.write(&cmd.encoded))
-                            {
+                            if let Err(err) = run_blocking(|| link.write(&cmd.encoded)) {
                                 auth_err = Some(err);
                                 break;
                             }
@@ -503,7 +579,7 @@ impl BudsSession {
         }
 
         if !authenticated {
-            tokio::task::block_in_place(|| link.close());
+            run_blocking(|| link.close());
             return Err(auth_err.unwrap_or(TransportError::Protocol(
                 buds_protocol::ProtocolError::AuthFailed("SPP auth failed"),
             )));
@@ -916,5 +992,47 @@ impl BudsSession {
                 .await;
         }
         self.link.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_blocking_works_on_multi_thread_and_current_thread_runtimes() {
+        let mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mt_val = mt.block_on(async { run_blocking(|| 42u32) });
+        assert_eq!(mt_val, 42);
+
+        let ct = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ct_val = ct.block_on(async { run_blocking(|| 99u32) });
+        assert_eq!(ct_val, 99);
+    }
+
+    #[test]
+    fn transient_ble_connect_err_excludes_deterministic_failures() {
+        assert!(is_transient_ble_connect_err(&TransportError::Timeout(
+            2_000
+        )));
+        assert!(is_transient_ble_connect_err(&TransportError::GattStatus(
+            "Unreachable".to_string()
+        )));
+        assert!(!is_transient_ble_connect_err(&TransportError::GattStatus(
+            "AccessDenied".to_string()
+        )));
+        assert!(!is_transient_ble_connect_err(&TransportError::GattStatus(
+            "ProtocolError".to_string()
+        )));
+        assert!(!is_transient_ble_connect_err(&TransportError::Platform(
+            "invalid device id".to_string()
+        )));
     }
 }

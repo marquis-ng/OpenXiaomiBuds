@@ -1,4 +1,4 @@
-//! Windows `WinRT` BLE GATT client for service `0000AF00` (`AF05`/`AF06`, fallback `AF07`/`AF08`)
+//! Windows `WinRT` BLE GATT client for service `0000AF00` (`AF07`/`AF08`, fallback `AF05`/`AF06`)
 //! and strictly filtered dual-mode paired Bluetooth device enumeration (BLE + Classic BR/EDR).
 //!
 //! All `WinRT` calls execute on background MTA threads and never touch the `WinUI` 3 STA thread.
@@ -314,7 +314,7 @@ impl std::fmt::Debug for BleGattLink {
 
 impl BleGattLink {
     /// Connects to a paired BLE device by Windows device ID, discovers `0xAF00`, enables
-    /// notifications on `AF06` (or `AF08`), and returns `(link, incoming_rx)`.
+    /// notifications on `AF08` (or `AF06`), and returns `(link, incoming_rx)`.
     #[cfg(not(windows))]
     pub fn connect_by_id(
         _device_id: &str,
@@ -577,11 +577,14 @@ mod win_impl {
             let service = discover_control_service(&device, target_guid)
                 .inspect_err(|_| cleanup_dev_and_session())?;
 
+            // APK `Lua/c$a.onServicesDiscovered` prefers the alternate (`AF07`/`AF08`) Anbei pair
+            // when both characteristic pairs are exposed on `0xAF00`, falling back to `AF05`/`AF06`.
             let (write_char, notify_char) =
-                find_pair(&service, UUID_GATT_WRITE_PRIMARY, UUID_GATT_NOTIFY_PRIMARY)
+                find_pair(&service, UUID_GATT_WRITE_ALT, UUID_GATT_NOTIFY_ALT)
                     .or_else(|err| match err {
-                        TransportError::ControlServiceNotFound(_) => {
-                            find_pair(&service, UUID_GATT_WRITE_ALT, UUID_GATT_NOTIFY_ALT)
+                        TransportError::ControlServiceNotFound(_)
+                        | TransportError::GattStatus(_) => {
+                            find_pair(&service, UUID_GATT_WRITE_PRIMARY, UUID_GATT_NOTIFY_PRIMARY)
                         }
                         other => Err(other),
                     })
@@ -692,7 +695,8 @@ mod win_impl {
             let chunk_limit = usize::from(self.max_pdu.load(Ordering::Relaxed))
                 .saturating_sub(3)
                 .max(20);
-            for chunk in data.chunks(chunk_limit) {
+            let mut chunks = data.chunks(chunk_limit).peekable();
+            while let Some(chunk) = chunks.next() {
                 if self.is_closed() {
                     return Err(TransportError::Closed);
                 }
@@ -720,6 +724,18 @@ mod win_impl {
                     .map_err(|e| TransportError::Platform(e.to_string()))?;
                 if status != GattCommunicationStatus::Success {
                     return Err(TransportError::GattStatus(status_name(status)));
+                }
+                // APK `Lua/c.a` sleeps 7 ms between consecutive GATT write chunks; required on
+                // `WriteWithoutResponse` where WinRT queues locally without peer ACK.
+                if self.write_option == GattWriteOption::WriteWithoutResponse
+                    && chunks.peek().is_some()
+                    && !self.is_closed()
+                {
+                    let pace = Duration::from_millis(7);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining > pace {
+                        std::thread::sleep(pace);
+                    }
                 }
             }
             Ok(())
@@ -892,7 +908,8 @@ mod win_impl {
             .map_err(|e| TransportError::Platform(e.to_string()))?;
         if w_list.Size().unwrap_or(0) == 0 || n_list.Size().unwrap_or(0) == 0 {
             return Err(TransportError::ControlServiceNotFound(
-                "0xAF00 found but AF05/AF06 and AF07/AF08 missing".to_string(),
+                "0xAF00 found but requested write/notify characteristic pair is missing"
+                    .to_string(),
             ));
         }
 
