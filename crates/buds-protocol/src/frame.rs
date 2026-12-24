@@ -144,20 +144,12 @@ impl RcspFrame {
 
     /// Encodes the frame onto the wire.
     pub fn encode(&self) -> Vec<u8> {
-        assert!(
-            self.payload.len() <= MAX_PAYLOAD_LEN,
-            "RCSP payload length {} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})",
-            self.payload.len()
-        );
-        let len = u16::try_from(self.payload.len()).expect("MAX_PAYLOAD_LEN fits in u16");
-        let mut out = Vec::with_capacity(8 + self.payload.len());
-        out.extend_from_slice(&FRAME_MAGIC);
-        out.push(self.flags);
-        out.push(self.opcode);
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&self.payload);
-        out.push(FRAME_TERMINATOR);
-        out
+        self.try_encode().unwrap_or_else(|_| {
+            panic!(
+                "RCSP payload length {} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})",
+                self.payload.len()
+            )
+        })
     }
 
     /// Decodes one complete frame starting at index 0, returning `(frame, bytes_consumed)`.
@@ -296,6 +288,7 @@ impl FrameDecoder {
             if payload_len > MAX_PAYLOAD_LEN {
                 // Skip past the false magic byte and attempt resync on any subsequent frame.
                 self.offset += 1;
+                self.pending_since = None;
                 continue;
             }
 
@@ -425,5 +418,72 @@ mod tests {
         let mut dec = FrameDecoder::new();
         assert_eq!(dec.push(&[0xFE, 0xDC, 0xBA, 0x00]), [] as [RcspFrame; 0]);
         assert!(dec.pending_since.is_some());
+    }
+
+    #[test]
+    fn decode_error_paths_and_accessors() {
+        assert!(matches!(
+            RcspFrame::decode(&[0xFE, 0xDC, 0xBA]),
+            Err(ProtocolError::BufferTooShort {
+                expected: 8,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            RcspFrame::decode(&[0x00, 0x00, 0x00, 0xC0, 0x02, 0x00, 0x00, 0xEF]),
+            Err(ProtocolError::InvalidMagic)
+        ));
+        assert!(matches!(
+            RcspFrame::decode(&[0xFE, 0xDC, 0xBA, 0xC0, 0x02, 0xFF, 0xFF, 0xEF]),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+        assert!(matches!(
+            RcspFrame::decode(&[0xFE, 0xDC, 0xBA, 0xC0, 0x02, 0x00, 0x05, 0x01, 0xEF]),
+            Err(ProtocolError::BufferTooShort {
+                expected: 13,
+                actual: 9
+            })
+        ));
+        assert!(matches!(
+            RcspFrame::decode(&[0xFE, 0xDC, 0xBA, 0xC0, 0x02, 0x00, 0x00, 0xAA]),
+            Err(ProtocolError::InvalidTerminator(0xAA))
+        ));
+
+        let cmd = RcspFrame::command(0xF3, 0x42, &[0xAA, 0xBB], true);
+        assert_eq!(cmd.command_sequence(), Some(0x42));
+        assert_eq!(cmd.command_params(), &[0xAA, 0xBB]);
+        assert_eq!(cmd.response_status(), None);
+        assert_eq!(cmd.response_sequence(), None);
+        assert_eq!(cmd.response_params(), &[] as &[u8]);
+
+        let ack = RcspFrame::ack_response(0x0E, 0x19);
+        assert!(!ack.is_command());
+        assert_eq!(ack.command_sequence(), None);
+        assert_eq!(ack.command_params(), &[] as &[u8]);
+        assert_eq!(ack.response_status(), Some(0x00));
+        assert_eq!(ack.response_sequence(), Some(0x19));
+        assert_eq!(ack.response_params(), &[] as &[u8]);
+    }
+
+    #[test]
+    fn decoder_handles_oversized_chunk_and_resets_pending_on_oversized_payload_len() {
+        // Chunk larger than MAX_SLICE (4104) with a valid frame spanning the slice boundary.
+        let frame = RcspFrame::command(0x03, 0x07, &[0x11, 0x22, 0x33], true);
+        let wire = frame.encode();
+        let mut blob = vec![0x00u8; 4100];
+        blob.extend_from_slice(&wire);
+        let mut dec = FrameDecoder::new();
+        let decoded = dec.push(&blob);
+        assert_eq!(decoded, vec![frame.clone()]);
+
+        // Regression for B31: skipping oversized payload_len must clear pending_since.
+        let mut dec2 = FrameDecoder::new();
+        let mut bad_then_partial = vec![0xFE, 0xDC, 0xBA, 0xC0, 0x02, 0xFF, 0xFF, 0xEF];
+        bad_then_partial.extend_from_slice(&wire[..4]);
+        dec2.pending_since = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap());
+        assert_eq!(dec2.push(&bad_then_partial), [] as [RcspFrame; 0]);
+        // pending_since should be freshly stamped, not the expired 10s-ago timestamp.
+        assert!(dec2.pending_since.unwrap().elapsed() < Duration::from_secs(2));
+        assert_eq!(dec2.push(&wire[4..]), vec![frame]);
     }
 }

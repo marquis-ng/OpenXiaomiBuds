@@ -448,13 +448,17 @@ pub fn parse_target_info(params: &[u8]) -> Result<TargetInfo, ProtocolError> {
     for tlv in ShortTlv::decode_all(params)? {
         match tlv.tag {
             target_info_tag::NAME => {
-                info.name = Some(String::from_utf8_lossy(&tlv.value).into_owned());
+                let bytes = match tlv.value.iter().position(|&b| b == 0) {
+                    Some(nul) => &tlv.value[..nul],
+                    None => &tlv.value,
+                };
+                info.name = Some(String::from_utf8_lossy(bytes).into_owned());
             }
             target_info_tag::VID_PID if tlv.value.len() >= 4 => {
                 info.vid = Some(u16::from_be_bytes([tlv.value[0], tlv.value[1]]));
                 info.pid = Some(u16::from_be_bytes([tlv.value[2], tlv.value[3]]));
             }
-            target_info_tag::BATTERY => {
+            target_info_tag::BATTERY if !tlv.value.is_empty() => {
                 info.battery = Some(BatterySnapshot::from_rcsp_array(&tlv.value));
             }
             target_info_tag::COLOR_TYPE if tlv.value.len() == 1 => {
@@ -511,7 +515,7 @@ pub fn parse_status_report(params: &[u8]) -> Result<DeviceStatusReport, Protocol
     let mut report = DeviceStatusReport::default();
     for tlv in ShortTlv::decode_all(params)? {
         match tlv.tag {
-            status_tag::BATTERY => {
+            status_tag::BATTERY if !tlv.value.is_empty() => {
                 report.battery = Some(BatterySnapshot::from_rcsp_array(&tlv.value));
             }
             status_tag::NOISE_MODE => {
@@ -1166,5 +1170,87 @@ mod tests {
     #[test]
     fn encode_device_name_rejects_embedded_nul() {
         assert!(encode_device_name("Buds\0Pro").is_err());
+    }
+
+    #[test]
+    fn parse_target_info_and_run_info_and_empty_battery_tlv() {
+        // Regression for B30 + previously untested parse_target_info / parse_run_info
+        let mut target_wire = Vec::new();
+        target_wire.extend(
+            ShortTlv::new(target_info_tag::NAME, b"My Buds\0\0".to_vec())
+                .encode()
+                .unwrap(),
+        );
+        target_wire.extend(
+            ShortTlv::new(target_info_tag::VID_PID, vec![0x27, 0x17, 0x50, 0xE3])
+                .encode()
+                .unwrap(),
+        );
+        target_wire.extend(
+            ShortTlv::new(target_info_tag::BATTERY, vec![])
+                .encode()
+                .unwrap(),
+        );
+        target_wire.extend(
+            ShortTlv::new(target_info_tag::COLOR_TYPE, vec![0x02])
+                .encode()
+                .unwrap(),
+        );
+        target_wire.extend(
+            ShortTlv::new(target_info_tag::SPATIAL_TYPE, vec![0x01])
+                .encode()
+                .unwrap(),
+        );
+        let ti = parse_target_info(&target_wire).unwrap();
+        assert_eq!(ti.name.as_deref(), Some("My Buds"));
+        assert_eq!(ti.vid, Some(0x2717));
+        assert_eq!(ti.pid, Some(0x50E3));
+        assert_eq!(ti.battery, None);
+        assert_eq!(ti.color_type, Some(0x02));
+        assert_eq!(ti.spatial_type, Some(0x01));
+
+        // Empty battery TLV in status report must yield None.
+        let status_wire = ShortTlv::new(status_tag::BATTERY, vec![]).encode().unwrap();
+        assert_eq!(parse_status_report(&status_wire).unwrap().battery, None);
+
+        // parse_run_info
+        let mut run_wire = Vec::new();
+        run_wire.extend(
+            ShortTlv::new(run_info_tag::EDR_ADDRESS, vec![1, 2, 3, 4, 5, 6])
+                .encode()
+                .unwrap(),
+        );
+        run_wire.extend(
+            ShortTlv::new(run_info_tag::ANC_STATUS, vec![0x01])
+                .encode()
+                .unwrap(),
+        );
+        run_wire.extend(
+            ShortTlv::new(run_info_tag::AUTOPLAY_STATUS, vec![0x00])
+                .encode()
+                .unwrap(),
+        );
+        let ri = parse_run_info(&run_wire).unwrap();
+        assert_eq!(ri.edr_address, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(ri.anc_status, Some(0x01));
+        assert_eq!(ri.autoplay_status, Some(0x00));
+    }
+
+    #[test]
+    fn parse_custom_eq_boundary_and_error_cases() {
+        assert!(parse_custom_eq(&[0x01; 6]).is_none());
+        assert!(parse_custom_eq(&[0x02, 0x0A, 10, 0xF6, 1, 0, 1, 0, 32, 0]).is_none());
+        // bar_count == 0 -> None
+        assert!(parse_custom_eq(&[0x01, 0x0A, 10, 0xF6, 1, 0, 0]).is_none());
+        // bar_count > 32 -> None
+        assert!(parse_custom_eq(&[0x01, 0x0A, 10, 0xF6, 1, 0, 33]).is_none());
+        // Truncated bar -> None
+        assert!(parse_custom_eq(&[0x01, 0x0A, 10, 0xF6, 1, 0, 1, 0, 32]).is_none());
+        // 4-byte full notification volume response
+        let nv = parse_notification_volume(&[6, 5, 10, 1], None).unwrap();
+        assert_eq!(nv.current, 6);
+        assert_eq!(nv.recommended, 5);
+        assert_eq!(nv.max, 10);
+        assert_eq!(nv.min, 1);
     }
 }

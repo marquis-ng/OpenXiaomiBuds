@@ -78,7 +78,6 @@ impl DeviceConfigTlv {
                 if len != 0
                     && len != u8::MAX
                     && len != wrapped_len
-                    && usize::from(len) != 4 + inner_len
                     && usize::from(len) != 2 + inner_len
                 {
                     return Err(ProtocolError::InvalidTlvLength(len));
@@ -251,5 +250,69 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].config_id, BIG_DATA_CONFIG_ID);
         assert_eq!(decoded[0].value, payload);
+    }
+
+    #[test]
+    fn short_tlv_encode_and_error_paths() {
+        let tlv = ShortTlv::new(0x07, vec![0x50, 0x60]);
+        let wire = tlv.encode().unwrap();
+        assert_eq!(wire, vec![0x03, 0x07, 0x50, 0x60]);
+        assert_eq!(ShortTlv::decode_all(&wire).unwrap(), vec![tlv]);
+
+        // Zero-length value (len == 1) is valid.
+        let empty = ShortTlv::decode_all(&[0x01, 0x05]).unwrap();
+        assert_eq!(empty, vec![ShortTlv::new(0x05, vec![])]);
+
+        // Error cases.
+        assert!(matches!(
+            ShortTlv::decode_all(&[0x00, 0x05]),
+            Err(ProtocolError::InvalidTlvLength(0))
+        ));
+        assert!(matches!(
+            ShortTlv::decode_all(&[0x05, 0x05, 0x01]),
+            Err(ProtocolError::TruncatedTlv {
+                declared: 5,
+                available: 2
+            })
+        ));
+        assert!(matches!(
+            ShortTlv::new(0x01, vec![0u8; 255]).encode(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn device_config_tlv_encode_and_decode_error_paths() {
+        assert!(matches!(
+            DeviceConfigTlv::new(0x0001, vec![0u8; 254]).encode(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+        assert!(matches!(
+            DeviceConfigTlv::new(BIG_DATA_CONFIG_ID, vec![0u8; 65536]).encode(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+        assert!(matches!(
+            DeviceConfigTlv::decode_all(&[0x01, 0x00]),
+            Err(ProtocolError::InvalidTlvLength(1))
+        ));
+        assert!(matches!(
+            DeviceConfigTlv::decode_all(&[0x04, 0x00]),
+            Err(ProtocolError::TruncatedTlv { .. })
+        ));
+        assert!(matches!(
+            DeviceConfigTlv::decode_all(&[0x01, 0x00, 0x01]),
+            Err(ProtocolError::InvalidTlvLength(1))
+        ));
+        assert!(matches!(
+            DeviceConfigTlv::decode_all(&[0x00, 0x00, 0x34, 0x00]),
+            Err(ProtocolError::TruncatedTlv { .. })
+        ));
+        assert!(matches!(
+            DeviceConfigTlv::decode_all(&[0x00, 0x00, 0x34, 0x00, 0x04, 0xAA]),
+            Err(ProtocolError::TruncatedTlv {
+                declared: 4,
+                available: 1
+            })
+        ));
     }
 }

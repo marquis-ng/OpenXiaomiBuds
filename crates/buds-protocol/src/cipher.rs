@@ -124,7 +124,7 @@ pub fn key_schedule(key: &[u8; 16]) -> [u8; 272] {
 }
 
 #[inline]
-fn mix_f(state: &mut [u8; 16], key: &[u8]) {
+fn mix_f(state: &mut [u8; 16], key: &[u8; 16]) {
     for i in 0..16 {
         if is_masked(i) {
             state[i] ^= key[i];
@@ -135,7 +135,7 @@ fn mix_f(state: &mut [u8; 16], key: &[u8]) {
 }
 
 #[inline]
-fn mix_g(state: &mut [u8; 16], key: &[u8]) {
+fn mix_g(state: &mut [u8; 16], key: &[u8; 16]) {
     for i in 0..16 {
         if is_masked(i) {
             state[i] = state[i].wrapping_add(key[i]);
@@ -161,6 +161,7 @@ fn linear_mix(state: &[u8; 16]) -> [u8; 16] {
 /// Evaluates the 8-round cipher `Cipher(P, K)` with the `r == 2` initial-plaintext mix enabled.
 pub fn encrypt_block(plaintext: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
     let rk = key_schedule(key);
+    let (rk_blocks, _) = rk.as_chunks::<16>();
     let mut state = *plaintext;
     let initial = *plaintext;
 
@@ -168,7 +169,7 @@ pub fn encrypt_block(plaintext: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
         if r == 2 {
             mix_f(&mut state, &initial);
         }
-        mix_f(&mut state, &rk[32 * r..32 * r + 16]);
+        mix_f(&mut state, &rk_blocks[2 * r]);
         for (i, byte) in state.iter_mut().enumerate() {
             *byte = if is_masked(i) {
                 S1[usize::from(*byte)]
@@ -176,11 +177,11 @@ pub fn encrypt_block(plaintext: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
                 S2[usize::from(*byte)]
             };
         }
-        mix_g(&mut state, &rk[32 * r + 16..32 * r + 32]);
+        mix_g(&mut state, &rk_blocks[2 * r + 1]);
         state = linear_mix(&state);
     }
 
-    mix_f(&mut state, &rk[256..272]);
+    mix_f(&mut state, &rk_blocks[16]);
     state
 }
 

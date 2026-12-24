@@ -144,6 +144,12 @@ struct NoiseExtra {
     anc_wear_type: Option<u8>,
 }
 
+enum SoundEffectResolution {
+    Unspecified,
+    BlockedByFirmware,
+    Presets(Vec<EqPreset>),
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SpatialAudioExtra {
     #[serde(default, rename = "isNotSupportAptxAdaptive96k")]
@@ -465,8 +471,10 @@ impl CloudDeviceInfo {
     fn base_sound_effect_presets(
         parsed: &SoundEffectExtra,
         fw_version: Option<FirmwareVersion>,
-    ) -> Option<Vec<EqPreset>> {
-        let val = parsed.sound_effect.as_ref()?;
+    ) -> SoundEffectResolution {
+        let Some(val) = parsed.sound_effect.as_ref() else {
+            return SoundEffectResolution::Unspecified;
+        };
         let ids: Vec<u8> = if let Some(arr) = val.as_array() {
             arr.iter()
                 .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
@@ -477,19 +485,24 @@ impl CloudDeviceInfo {
                 && let Some(req) = FirmwareVersion::parse_dotted(&entry.fw_version)
                 && fw < req
             {
-                return None;
+                return SoundEffectResolution::BlockedByFirmware;
             }
             entry.effects
         } else {
             Vec::new()
         };
         let presets: Vec<EqPreset> = ids.into_iter().filter_map(EqPreset::from_u8).collect();
-        (!presets.is_empty()).then_some(presets)
+        if presets.is_empty() {
+            SoundEffectResolution::Unspecified
+        } else {
+            SoundEffectResolution::Presets(presets)
+        }
     }
 
-    pub fn eq_presets(&self, fw_version: Option<FirmwareVersion>) -> Option<Vec<EqPreset>> {
+    fn resolve_eq_presets(&self, fw_version: Option<FirmwareVersion>) -> SoundEffectResolution {
         // APK `SoundEffectVM.requestSupportiveSoundEffects` checks `2006` first; if it has valid
         // extraInfo, `2016` and `ota_sound_effect` are skipped.
+        let mut saw_fw_block = false;
         for parsed in self.func_extras_by_priority::<SoundEffectExtra>(&[2006, 2016]) {
             let mut selected_presets: Option<Vec<EqPreset>> = None;
             if let Some(fw) = fw_version {
@@ -513,15 +526,32 @@ impl CloudDeviceInfo {
                 }
             }
 
-            if selected_presets.is_none() {
-                selected_presets = Self::base_sound_effect_presets(&parsed, fw_version);
+            if let Some(presets) = selected_presets {
+                return SoundEffectResolution::Presets(presets);
             }
 
-            if let Some(presets) = selected_presets {
-                return Some(presets);
+            match Self::base_sound_effect_presets(&parsed, fw_version) {
+                SoundEffectResolution::Presets(presets) => {
+                    return SoundEffectResolution::Presets(presets);
+                }
+                SoundEffectResolution::BlockedByFirmware => {
+                    saw_fw_block = true;
+                }
+                SoundEffectResolution::Unspecified => {}
             }
         }
-        None
+        if saw_fw_block {
+            SoundEffectResolution::BlockedByFirmware
+        } else {
+            SoundEffectResolution::Unspecified
+        }
+    }
+
+    pub fn eq_presets(&self, fw_version: Option<FirmwareVersion>) -> Option<Vec<EqPreset>> {
+        match self.resolve_eq_presets(fw_version) {
+            SoundEffectResolution::Presets(presets) => Some(presets),
+            SoundEffectResolution::BlockedByFirmware | SoundEffectResolution::Unspecified => None,
+        }
     }
 
     /// Resolves supported Scene Rendering modes from `func_id` `2009` `sound_render.scenes`.
@@ -583,8 +613,11 @@ impl CloudDeviceInfo {
                 if !has_eq_func {
                     false
                 } else if fw_version.is_some() {
-                    self.eq_presets(fw_version)
-                        .is_none_or(|p| p.contains(&EqPreset::Personalized))
+                    match self.resolve_eq_presets(fw_version) {
+                        SoundEffectResolution::Presets(p) => p.contains(&EqPreset::Personalized),
+                        SoundEffectResolution::BlockedByFirmware => false,
+                        SoundEffectResolution::Unspecified => true,
+                    }
                 } else {
                     // When firmware is unknown yet, allow Custom EQ if either the base presets
                     // or any valid OTA override enables `Personalized` (so initial probing doesn't
@@ -650,7 +683,12 @@ impl CloudDeviceInfo {
             }
             // Match `eq_presets()` precedence: once a usable 2006/2016 entry is found,
             // do not fall through to a lower-precedence 2016 entry.
-            if has_any_valid_ota || Self::base_sound_effect_presets(&parsed, None).is_some() {
+            if has_any_valid_ota
+                || matches!(
+                    Self::base_sound_effect_presets(&parsed, None),
+                    SoundEffectResolution::Presets(_)
+                )
+            {
                 return false;
             }
         }
@@ -708,8 +746,7 @@ impl CloudDeviceInfo {
     /// Matches APK `GestureControlLongPressViewModel.hasShowNoiseSelectUi` (`4003` `noise_ctrl.len() > 2`).
     fn supports_gesture_noise_cycle(&self) -> bool {
         self.func_extras::<GestureActionExtra>(&[4003])
-            .next()
-            .is_some_and(|p| p.noise_ctrl.len() > 2)
+            .any(|p| p.noise_ctrl.len() > 2)
     }
 
     /// Matches APK `DeviceVidPidTypeUtilsKt.isL71` (Xiaomi Buds 4 Pro: `0x2717` / `0x5035|0x503B`).
@@ -741,7 +778,7 @@ impl CloudDeviceInfo {
         let vid = self.vid_u16();
         let pid = self.pid_u16();
         let anc_wear_type = self
-            .func_extras::<NoiseExtra>(&[1001, 1002, 1003, 1004, 1005])
+            .func_extras::<NoiseExtra>(&[1001, 1002, 1003, 1004, 1005, 1006, 1007])
             .find_map(|p| p.anc_wear_type);
         // noWearSettingNoise: N76 (506C/506D), N76G (506F), K73 (5025/502D), K75 (5026/502B), or ancWearType == 1
         if anc_wear_type == Some(1)
@@ -1367,6 +1404,75 @@ mod tests {
         assert_eq!(
             dev.allows_config(config_id::GESTURE_NOISE_CYCLE),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn noise_wear_1006_1007_duplicate_4003_and_fw_gated_custom_eq() {
+        // Regressions for B13, B14, and B29
+        let dev = CloudDeviceInfo {
+            model: "test.model".into(),
+            vid: "2717".into(),
+            pid: "50FF".into(),
+            func_list: vec![
+                DeviceFunction {
+                    func_id: 1006,
+                    group_id: 0,
+                    extra_data: Some(r#"{"anc_wear_type":1}"#.into()),
+                },
+                DeviceFunction {
+                    func_id: 2016,
+                    group_id: 0,
+                    extra_data: Some(
+                        r#"{"sound_effect":{"fw_version":"3.0.0.0","effects":[0,1,10]}}"#.into(),
+                    ),
+                },
+                DeviceFunction {
+                    func_id: 4003,
+                    group_id: 0,
+                    extra_data: Some(r#"{"noise_ctrl":[0,1]}"#.into()),
+                },
+                DeviceFunction {
+                    func_id: 4003,
+                    group_id: 0,
+                    extra_data: Some(r#"{"noise_ctrl":[0,1,2]}"#.into()),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // B13: 1006 anc_wear_type=1 -> None (no wear requirement)
+        assert_eq!(dev.noise_wear_requirement(None), NoiseWearRequirement::None);
+        // B14: fw < 3.0.0.0 must NOT allow CUSTOM_EQ
+        assert_eq!(
+            dev.allows_config_for_fw(config_id::CUSTOM_EQ, Some(FirmwareVersion::new(2, 0, 0, 0))),
+            Some(false)
+        );
+        assert_eq!(
+            dev.allows_config_for_fw(config_id::CUSTOM_EQ, Some(FirmwareVersion::new(3, 0, 0, 0))),
+            Some(true)
+        );
+        // B29: second 4003 entry has 3 noise_ctrl modes -> true
+        assert_eq!(
+            dev.allows_config(config_id::GESTURE_NOISE_CYCLE),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn find_by_name_nbsp_and_empty_func_list() {
+        let mut catalog = ProductCatalog::default();
+        catalog.products.push(CloudDeviceInfo {
+            name: "Redmi Buds 8 Pro".into(),
+            vid: "2717".into(),
+            pid: "50E3".into(),
+            ..Default::default()
+        });
+        assert!(catalog.find_by_name("").is_none());
+        assert!(catalog.find_by_name("Redmi\u{00A0}Buds 8 Pro").is_some());
+        assert_eq!(
+            catalog.products[0].allows_config_for_fw(config_id::CUSTOM_EQ, None),
+            None
         );
     }
 }

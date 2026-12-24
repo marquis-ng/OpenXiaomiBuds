@@ -235,4 +235,46 @@ mod tests {
         assert_eq!(adv.battery.left.percent, Some(90));
         assert_eq!(adv.battery.case.percent, Some(100));
     }
+
+    #[test]
+    fn fd2d_and_manufacturer_data_edge_cases() {
+        // Short 0xFD2D payload
+        assert!(FastConnectAdvert::parse(&[0x2D, 0xFD, 0x01]).is_err());
+        // Wrong UUID
+        let mut bad_uuid = [0u8; 22];
+        bad_uuid[0] = 0xAA;
+        bad_uuid[1] = 0xBB;
+        assert!(FastConnectAdvert::parse(&bad_uuid).is_err());
+        // Valid 18-byte 0xFD2D without VID/PID
+        let mut short_fd2d = [0u8; 18];
+        short_fd2d[0] = 0x2D;
+        short_fd2d[1] = 0xFD;
+        short_fd2d[2] = 0x01;
+        short_fd2d[3] = 0x01;
+        short_fd2d[14] = 50;
+        let parsed = FastConnectAdvert::parse(&short_fd2d).unwrap();
+        assert_eq!(parsed.vendor_id, 0);
+        assert_eq!(parsed.product_id, 0);
+        assert_eq!(parsed.battery.right.percent, Some(50));
+
+        // All-zero and all-FF MACs in manufacturer data are filtered out -> None
+        let mut mfr = [0u8; 26];
+        mfr[0] = 0x8F;
+        mfr[1] = 0x03;
+        mfr[2] = 0x16;
+        mfr[3] = 0x01;
+        assert_eq!(
+            FastConnectAdvert::parse_manufacturer_data(&mfr)
+                .unwrap()
+                .edr_address,
+            None
+        );
+        mfr[13..19].fill(0xFF);
+        assert_eq!(
+            FastConnectAdvert::parse_manufacturer_data(&mfr)
+                .unwrap()
+                .edr_address,
+            None
+        );
+    }
 }

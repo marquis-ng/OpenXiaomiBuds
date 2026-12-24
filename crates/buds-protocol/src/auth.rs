@@ -42,6 +42,7 @@ enum BleAuthState {
     WaitingDeviceChallenge,
     WaitingFinalPass,
     Authenticated,
+    Failed,
 }
 
 impl BleAuthMachine {
@@ -67,7 +68,21 @@ impl BleAuthMachine {
     /// Returns any coalesced post-authentication bytes that arrived in the same BLE notification
     /// right after the 5-byte `0x02 || "pass"` token so they can be fed into the RCSP `FrameDecoder`.
     pub fn take_remaining_bytes(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.rx_buf)
+        let mut out = std::mem::take(&mut self.rx_buf);
+        if !self.rcsp_buf.is_empty() {
+            out.extend_from_slice(&self.rcsp_buf);
+            self.rcsp_buf.clear();
+        }
+        self.rcsp_pending_since = None;
+        out
+    }
+
+    fn fail(&mut self, reason: &'static str) -> ProtocolError {
+        self.state = BleAuthState::Failed;
+        self.rx_buf.clear();
+        self.rcsp_buf.clear();
+        self.rcsp_pending_since = None;
+        ProtocolError::AuthFailed(reason)
     }
 
     /// Starts the handshake (Step 1: `00 || R1`).
@@ -147,51 +162,32 @@ impl BleAuthMachine {
     }
 
     fn strip_leading_rcsp_from_rx_buf(&mut self) {
-        while self.rx_buf.starts_with(&FRAME_MAGIC) {
-            if self.rx_buf.len() >= 7 {
-                let payload_len = usize::from(u16::from_be_bytes([self.rx_buf[5], self.rx_buf[6]]));
-                if payload_len > MAX_PAYLOAD_LEN {
-                    self.rx_buf.drain(..1);
-                    continue;
-                }
-                let total_len = 8 + payload_len;
-                if self.rx_buf.len() >= total_len {
-                    if self.rx_buf[total_len - 1] == FRAME_TERMINATOR {
-                        self.rx_buf.drain(..total_len);
-                    } else {
-                        self.rx_buf.drain(..1);
-                    }
-                } else {
-                    // Move incomplete candidate ahead of any buffered bytes so future chunks verify 0xEF.
-                    let mut merged = std::mem::take(&mut self.rx_buf);
-                    merged.extend_from_slice(&self.rcsp_buf);
-                    self.rcsp_buf = merged;
-                    self.rcsp_pending_since.get_or_insert_with(Instant::now);
-                    return;
-                }
-            } else {
-                let mut merged = std::mem::take(&mut self.rx_buf);
-                merged.extend_from_slice(&self.rcsp_buf);
-                self.rcsp_buf = merged;
-                self.rcsp_pending_since.get_or_insert_with(Instant::now);
-                return;
-            }
+        if !self.rx_buf.starts_with(&FRAME_MAGIC) {
+            return;
         }
+        let mut merged = std::mem::take(&mut self.rx_buf);
+        merged.extend_from_slice(&self.rcsp_buf);
+        self.rcsp_buf = merged;
+        let mut non_rcsp = Vec::new();
+        Self::drain_rcsp_candidates(
+            &mut self.rcsp_buf,
+            &mut self.rcsp_pending_since,
+            &mut non_rcsp,
+        );
+        self.rx_buf = non_rcsp;
     }
 
     /// Processes an incoming raw BLE notification during authentication, buffering split chunks.
     pub fn on_notify(&mut self, data: &[u8]) -> Result<BleAuthAction, ProtocolError> {
         const MAX_AUTH_RX_BUF: usize = (MAX_PAYLOAD_LEN + 8) * 2;
-        if !matches!(self.state, BleAuthState::Init | BleAuthState::Authenticated) {
+        if !matches!(
+            self.state,
+            BleAuthState::Init | BleAuthState::Authenticated | BleAuthState::Failed
+        ) {
             let mut filtered = Vec::new();
             if !self.rcsp_buf.is_empty() || data.starts_with(&FRAME_MAGIC) {
                 if self.rcsp_buf.len().saturating_add(data.len()) > MAX_AUTH_RX_BUF {
-                    self.rcsp_buf.clear();
-                    self.rcsp_pending_since = None;
-                    self.rx_buf.clear();
-                    return Err(ProtocolError::AuthFailed(
-                        "BLE auth receive buffer exceeded limit",
-                    ));
+                    return Err(self.fail("BLE auth receive buffer exceeded limit"));
                 }
                 self.rcsp_buf.extend_from_slice(data);
                 Self::drain_rcsp_candidates(
@@ -204,12 +200,7 @@ impl BleAuthMachine {
             }
             if !filtered.is_empty() {
                 if self.rx_buf.len().saturating_add(filtered.len()) > MAX_AUTH_RX_BUF {
-                    self.rx_buf.clear();
-                    self.rcsp_buf.clear();
-                    self.rcsp_pending_since = None;
-                    return Err(ProtocolError::AuthFailed(
-                        "BLE auth receive buffer exceeded limit",
-                    ));
+                    return Err(self.fail("BLE auth receive buffer exceeded limit"));
                 }
                 self.rx_buf.extend_from_slice(&filtered);
             }
@@ -225,15 +216,11 @@ impl BleAuthMachine {
                 }
                 let pkt: Vec<u8> = self.rx_buf.drain(..17).collect();
                 if pkt[0] != 0x01 {
-                    self.rx_buf.clear();
-                    return Err(ProtocolError::AuthFailed(
-                        "expected 17-byte 0x01 || T(R1) response",
-                    ));
+                    return Err(self.fail("expected 17-byte 0x01 || T(R1) response"));
                 }
                 let expected = auth_transform(&self.host_challenge);
                 if pkt[1..17] != expected {
-                    self.rx_buf.clear();
-                    return Err(ProtocolError::AuthFailed("device T(R1) mismatch"));
+                    return Err(self.fail("device T(R1) mismatch"));
                 }
                 self.state = BleAuthState::WaitingDeviceChallenge;
                 Ok(BleAuthAction::SendRaw(BLE_PASS_TOKEN.to_vec()))
@@ -244,10 +231,7 @@ impl BleAuthMachine {
                 }
                 let pkt: Vec<u8> = self.rx_buf.drain(..17).collect();
                 if pkt[0] != 0x00 {
-                    self.rx_buf.clear();
-                    return Err(ProtocolError::AuthFailed(
-                        "expected 17-byte 0x00 || R2 device challenge",
-                    ));
+                    return Err(self.fail("expected 17-byte 0x00 || R2 device challenge"));
                 }
                 let mut peer_challenge = [0u8; 16];
                 peer_challenge.copy_from_slice(&pkt[1..17]);
@@ -263,14 +247,14 @@ impl BleAuthMachine {
                     return Ok(BleAuthAction::Continue);
                 }
                 if self.rx_buf[..5] != BLE_PASS_TOKEN {
-                    self.rx_buf.clear();
-                    return Err(ProtocolError::AuthFailed("expected final pass token"));
+                    return Err(self.fail("expected final pass token"));
                 }
                 self.rx_buf.drain(..BLE_PASS_TOKEN.len());
                 self.state = BleAuthState::Authenticated;
                 Ok(BleAuthAction::Authenticated)
             }
             BleAuthState::Init => Err(ProtocolError::AuthFailed("handshake not started")),
+            BleAuthState::Failed => Err(ProtocolError::AuthFailed("authentication already failed")),
             BleAuthState::Authenticated => Ok(BleAuthAction::Authenticated),
         }
     }
@@ -850,8 +834,8 @@ mod tests {
             Ok(BleAuthAction::Continue)
         ));
         assert!(machine.rcsp_pending_since.is_none());
-        // Advances by 1 byte on oversized payload_len instead of blindly swallowing 7 bytes.
-        assert_eq!(machine.rx_buf, malformed[1..]);
+        // Preserves non-RCSP bytes on oversized payload_len instead of blindly swallowing 7 bytes.
+        assert_eq!(machine.rx_buf, malformed);
     }
 
     #[test]
@@ -969,6 +953,100 @@ mod tests {
         // Malformed device 0x50 command (too short)
         let bad_cmd = RcspFrame::command(opcode::AUTH_CHALLENGE, 1, &[0x02], true);
         assert!(m.on_frame(&bad_cmd).is_err());
+        assert_eq!(m.state, SppAuthState::Failed);
+    }
+
+    #[test]
+    fn ble_auth_take_remaining_bytes_preserves_trailing_partial_rcsp_in_rcsp_buf() {
+        // Regression for B1: [unsolicited RCSP][BLE_PASS_TOKEN][partial post-auth RCSP]
+        let r1 = [0x11u8; 16];
+        let r2 = [0x22u8; 16];
+        let mut m = BleAuthMachine::new(r1);
+        let _ = m.start();
+
+        let mut step1 = vec![0x01];
+        step1.extend_from_slice(&auth_transform(&r1));
+        assert!(matches!(
+            m.on_notify(&step1).unwrap(),
+            BleAuthAction::SendRaw(_)
+        ));
+        let mut step2 = vec![0x00];
+        step2.extend_from_slice(&r2);
+        assert!(matches!(
+            m.on_notify(&step2).unwrap(),
+            BleAuthAction::SendRaw(_)
+        ));
+
+        let unsolicited = RcspFrame::command(0x0E, 1, &[0x02, 0x00, 0x50], false).encode();
+        let partial_post_auth = [0xFE, 0xDC, 0xBA, 0x84, 0x0E];
+        let mut pkt = unsolicited;
+        pkt.extend_from_slice(&BLE_PASS_TOKEN);
+        pkt.extend_from_slice(&partial_post_auth);
+
+        assert_eq!(m.on_notify(&pkt).unwrap(), BleAuthAction::Authenticated);
+        assert_eq!(m.take_remaining_bytes(), partial_post_auth);
+        assert_eq!(m.take_remaining_bytes(), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn ble_auth_failure_transitions_to_terminal_failed_state() {
+        // Regression for B28
+        let mut unstarted = BleAuthMachine::new([0x11; 16]);
+        assert!(unstarted.on_notify(&[0x01]).is_err());
+
+        let mut m = BleAuthMachine::new([0x11; 16]);
+        let _ = m.start();
+        // Wrong T(R1)
+        let mut bad = vec![0x01];
+        bad.extend_from_slice(&[0xFF; 16]);
+        assert!(m.on_notify(&bad).is_err());
+        assert_eq!(m.state, BleAuthState::Failed);
+        // Subsequent valid notification must still fail.
+        let mut valid = vec![0x01];
+        valid.extend_from_slice(&auth_transform(&[0x11; 16]));
+        assert!(m.on_notify(&valid).is_err());
+        assert!(!m.is_authenticated());
+    }
+
+    #[test]
+    fn spp_auth_handles_init_error_and_device_rejection_0x51() {
+        let mut unstarted = SppAuthMachine::new([0x44; 16]);
+        let dummy = RcspFrame::command(opcode::AUTH_CHALLENGE, 1, &[0x01], true);
+        assert!(unstarted.on_frame(&dummy).is_err());
+
+        let r1 = [0x44u8; 16];
+        let r2 = [0x55u8; 16];
+        let mut m = SppAuthMachine::new(r1);
+        let start = m.start();
+        let seq = start.command_sequence().unwrap();
+
+        let mut resp_payload = vec![0x00, seq, 0x02];
+        resp_payload.extend_from_slice(&auth_transform(&r1));
+        let resp_frame = RcspFrame {
+            flags: flags::RESPONSE,
+            opcode: opcode::AUTH_CHALLENGE,
+            payload: resp_payload,
+        };
+        assert!(matches!(
+            m.on_frame(&resp_frame).unwrap(),
+            SppAuthAction::SendFrame(_)
+        ));
+
+        // Device sends reverse challenge 0x50
+        let mut dev_chal = vec![0x02];
+        dev_chal.extend_from_slice(&r2);
+        let dev_50 = RcspFrame::command(opcode::AUTH_CHALLENGE, 2, &dev_chal, true);
+        assert!(matches!(
+            m.on_frame(&dev_50).unwrap(),
+            SppAuthAction::SendFrame(_)
+        ));
+
+        // Device rejects with 0x51 pairResult = 1
+        let dev_reject = RcspFrame::command(opcode::AUTH_RESULT, 3, &[0x02, 0x01], true);
+        assert!(matches!(
+            m.on_frame(&dev_reject).unwrap(),
+            SppAuthAction::SendFrameAndFail { .. }
+        ));
         assert_eq!(m.state, SppAuthState::Failed);
     }
 }
