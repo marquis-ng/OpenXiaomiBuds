@@ -44,10 +44,21 @@ pub enum SpatialSceneSync {
     Clear,
 }
 
+/// Mutually-exclusive peer setting to clear before writing a primary config,
+/// and restore if the primary write fails or is silently rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerClear {
+    /// Standard boolean config TLV cleared with `[0]` and restored with `[1]`.
+    Config(u16),
+    /// Legacy adaptive ANC (`0x0B` level `3` on / `2` off) cleared with level `2` and restored with `3`.
+    LegacyAutoNoise,
+}
+
 /// Commands sent from the `WinUI` 3 UI thread to the background Bluetooth/cloud runtime.
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
     SyncCatalog,
+    ClearCache,
     FetchDeviceImage {
         url: String,
     },
@@ -68,9 +79,9 @@ pub enum WorkerCommand {
     WriteConfig {
         config_id: u16,
         value: Vec<u8>,
-        /// Optional mutually-exclusive peer config to clear (`[0]`) before writing,
-        /// and restore (`[1]`) if the primary write fails.
-        clear_peer: Option<u16>,
+        /// Optional mutually-exclusive peer setting to clear before writing,
+        /// and restore if the primary write fails.
+        clear_peer: Option<PeerClear>,
     },
     SetVoiceDetection(VoiceDetectionMode),
     SetNotificationVolume(u8),
@@ -423,6 +434,7 @@ async fn run_worker_loop<F>(
                         timers.clear_all();
                         ctx.generation = generation;
                         ctx.active_find_target = None;
+                        ctx.connected_container_id = None;
                         if let Some(active) = ctx.active_fit_test.take()
                             && let Some(s) = ctx.session.as_mut()
                         {
@@ -516,6 +528,44 @@ async fn run_worker_loop<F>(
                                 Err(err) => {
                                     tracing::debug!(%err, "cloud catalog sync task failed");
                                     on_msg_bg(AppMessage::CatalogSyncFailed);
+                                }
+                            }
+                        });
+                    }
+                    WorkerCommand::ClearCache => {
+                        if let Ok(mut guard) = ctx.catalog.write() {
+                            *guard = None;
+                        }
+                        let catalog_store = std::sync::Arc::clone(&ctx.catalog);
+                        let on_msg_bg = std::sync::Arc::clone(&on_msg);
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(cloud::clear_cache)
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Clear cache task failed: {e}")));
+                            let ok = res.is_ok();
+                            on_msg_bg(AppMessage::CacheCleared(res));
+                            if ok {
+                                let seed = ProductCatalog::default();
+                                match tokio::task::spawn_blocking(move || cloud::sync_catalog(&seed))
+                                    .await
+                                {
+                                    Ok(Ok(updated)) => {
+                                        if let Ok(mut guard) = catalog_store.write() {
+                                            *guard = Some(updated.clone());
+                                        }
+                                        on_msg_bg(AppMessage::CatalogLoaded {
+                                            catalog: updated,
+                                            is_final: true,
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        tracing::debug!(%err, "cloud catalog sync skipped after cache clear");
+                                        on_msg_bg(AppMessage::CatalogSyncFailed);
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(%err, "cloud catalog sync task failed after cache clear");
+                                        on_msg_bg(AppMessage::CatalogSyncFailed);
+                                    }
                                 }
                             }
                         });
@@ -622,9 +672,12 @@ async fn run_worker_loop<F>(
                     && let Some(active) = ctx.active_fit_test.as_mut()
                     && !active.audio_started
                 {
-                    if let Err(err_code) = audio::play_fit_test_cue(ctx.connected_container_id) {
-                        tracing::warn!(err_code, "PlaySoundW failed on fit test fallback start");
-                    }
+                    let container_id = ctx.connected_container_id;
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err_code) = audio::play_fit_test_cue(container_id) {
+                            tracing::warn!(err_code, "fit test audio cue failed on fallback start");
+                        }
+                    });
                     active.audio_started = true;
                 }
             }
@@ -742,7 +795,29 @@ async fn read_and_emit<F: Fn(AppMessage)>(
     id: u16,
     on_msg: &F,
 ) {
-    emit_read_result(id, generation, session.read_configs(&[id]).await, on_msg);
+    emit_read_result(
+        id,
+        generation,
+        session.read_configs(&[id]).await,
+        false,
+        on_msg,
+    );
+}
+
+async fn read_and_emit_after_write<F: Fn(AppMessage)>(
+    session: &mut BudsSession,
+    generation: u64,
+    id: u16,
+    write_failed: bool,
+    on_msg: &F,
+) {
+    emit_read_result(
+        id,
+        generation,
+        session.read_configs(&[id]).await,
+        write_failed,
+        on_msg,
+    );
 }
 
 async fn read_and_emit_with_timeout<F: Fn(AppMessage)>(
@@ -756,6 +831,7 @@ async fn read_and_emit_with_timeout<F: Fn(AppMessage)>(
         id,
         generation,
         session.read_configs_with_timeout(&[id], timeout_ms).await,
+        false,
         on_msg,
     );
 }
@@ -764,10 +840,11 @@ fn emit_read_result<F: Fn(AppMessage)>(
     id: u16,
     generation: u64,
     res: Result<Vec<buds_protocol::tlv::DeviceConfigTlv>, buds_transport::TransportError>,
+    revert_on_miss: bool,
     on_msg: &F,
 ) {
     match res {
-        Ok(tlvs) => {
+        Ok(tlvs) if !tlvs.is_empty() => {
             for tlv in tlvs {
                 on_msg(AppMessage::ConfigUpdated {
                     generation,
@@ -776,8 +853,22 @@ fn emit_read_result<F: Fn(AppMessage)>(
                 });
             }
         }
+        Ok(_) => {
+            if revert_on_miss {
+                on_msg(AppMessage::ConfigRevert {
+                    generation,
+                    config_id: id,
+                });
+            }
+        }
         Err(err) => {
             tracing::debug!(config_id = format_args!("0x{id:04X}"), %err, "config read skipped");
+            if revert_on_miss {
+                on_msg(AppMessage::ConfigRevert {
+                    generation,
+                    config_id: id,
+                });
+            }
         }
     }
 }
@@ -1025,7 +1116,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         }
         WorkerCommand::SetNoiseLevel { mode, level } => {
             if let Some(s) = ctx.session.as_mut() {
-                if let Err(err) = s.set_noise_level(mode, level).await {
+                let write_failed = if let Err(err) = s.set_noise_level(mode, level).await {
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
                         message: format_write_error(
@@ -1034,8 +1125,12 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                             &err,
                         ),
                     });
-                }
-                read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+                    true
+                } else {
+                    false
+                };
+                read_and_emit_after_write(s, r#gen, config_id::NOISE_LEVEL, write_failed, on_msg)
+                    .await;
             }
         }
         WorkerCommand::SetWearDetection(enabled) => {
@@ -1055,10 +1150,14 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
             clear_peer,
         } => {
             if let Some(s) = ctx.session.as_mut() {
-                let peer_cleared = if let Some(peer_id) = clear_peer {
-                    s.write_verified_config(peer_id, vec![0]).await.is_ok()
-                } else {
-                    false
+                let peer_cleared = match clear_peer {
+                    Some(PeerClear::Config(peer_id)) => {
+                        s.write_verified_config(peer_id, vec![0]).await.is_ok()
+                    }
+                    Some(PeerClear::LegacyAutoNoise) => {
+                        s.set_noise_level(NoiseMode::Anc, 2).await.is_ok()
+                    }
+                    None => false,
                 };
                 let write_res = s.write_verified_config(config_id, value.clone()).await;
                 let read_res = s.read_configs(&[config_id]).await;
@@ -1069,12 +1168,18 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                             tlv.config_id == config_id && tlv.value.first().copied() == Some(0)
                         })
                     });
-                if (write_res.is_err() || silently_rejected)
-                    && peer_cleared
-                    && let Some(peer_id) = clear_peer
-                {
-                    let _ = s.write_verified_config(peer_id, vec![1]).await;
+                if (write_res.is_err() || silently_rejected) && peer_cleared {
+                    match clear_peer {
+                        Some(PeerClear::Config(peer_id)) => {
+                            let _ = s.write_verified_config(peer_id, vec![1]).await;
+                        }
+                        Some(PeerClear::LegacyAutoNoise) => {
+                            let _ = s.set_noise_level(NoiseMode::Anc, 3).await;
+                        }
+                        None => {}
+                    }
                 }
+                let write_failed = write_res.is_err();
                 if let Err(err) = write_res {
                     let message = format_config_write_error(config_id, &err);
                     on_msg(AppMessage::ErrorOccurred {
@@ -1082,15 +1187,21 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                         message,
                     });
                 }
-                if let Some(peer_id) = clear_peer {
-                    read_and_emit(s, r#gen, peer_id, on_msg).await;
+                match clear_peer {
+                    Some(PeerClear::Config(peer_id)) => {
+                        read_and_emit(s, r#gen, peer_id, on_msg).await;
+                    }
+                    Some(PeerClear::LegacyAutoNoise) => {
+                        read_and_emit(s, r#gen, config_id::NOISE_LEVEL, on_msg).await;
+                    }
+                    None => {}
                 }
-                emit_read_result(config_id, r#gen, read_res, on_msg);
+                emit_read_result(config_id, r#gen, read_res, write_failed, on_msg);
             }
         }
         WorkerCommand::SetVoiceDetection(mode) => {
             if let Some(s) = ctx.session.as_mut() {
-                if let Err(err) = s
+                let write_failed = if let Err(err) = s
                     .write_verified_config(config_id::VOICE_DETECTION, mode.to_wire().to_vec())
                     .await
                 {
@@ -1098,13 +1209,23 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                         generation: r#gen,
                         message: format!("Couldn't update Voice detection ({err})"),
                     });
-                }
-                read_and_emit(s, r#gen, config_id::VOICE_DETECTION, on_msg).await;
+                    true
+                } else {
+                    false
+                };
+                read_and_emit_after_write(
+                    s,
+                    r#gen,
+                    config_id::VOICE_DETECTION,
+                    write_failed,
+                    on_msg,
+                )
+                .await;
             }
         }
         WorkerCommand::SetNotificationVolume(vol) => {
             if let Some(s) = ctx.session.as_mut() {
-                if let Err(err) = s
+                let write_failed = if let Err(err) = s
                     .write_verified_config(config_id::NOTIFICATION_VOLUME, vec![vol])
                     .await
                 {
@@ -1112,8 +1233,18 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                         generation: r#gen,
                         message: format!("Couldn't update Notification sound volume ({err})"),
                     });
-                }
-                read_and_emit(s, r#gen, config_id::NOTIFICATION_VOLUME, on_msg).await;
+                    true
+                } else {
+                    false
+                };
+                read_and_emit_after_write(
+                    s,
+                    r#gen,
+                    config_id::NOTIFICATION_VOLUME,
+                    write_failed,
+                    on_msg,
+                )
+                .await;
             }
         }
         WorkerCommand::SetFindDevice(target) => apply_find_device(target, ctx, on_msg).await,
@@ -1138,6 +1269,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
             }
         }
         WorkerCommand::SyncCatalog
+        | WorkerCommand::ClearCache
         | WorkerCommand::FetchDeviceImage { .. }
         | WorkerCommand::StartFitTest { .. }
         | WorkerCommand::CancelFitTest
@@ -1166,7 +1298,7 @@ async fn handle_preview_eq<F: Fn(AppMessage)>(
                         &err,
                     ),
                 });
-                read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+                read_and_emit_after_write(s, generation, config_id::CUSTOM_EQ, true, on_msg).await;
                 return false;
             }
             true
@@ -1176,7 +1308,7 @@ async fn handle_preview_eq<F: Fn(AppMessage)>(
                 generation,
                 message: err.to_string(),
             });
-            read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+            read_and_emit_after_write(s, generation, config_id::CUSTOM_EQ, true, on_msg).await;
             false
         }
     }
@@ -1191,7 +1323,7 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
 ) {
     match cmd {
         WorkerCommand::SetCommuteMode(mode) => {
-            if let Err(err) = s
+            let write_failed = if let Err(err) = s
                 .write_verified_config(config_id::COMMUTING_IMMERSE, vec![mode as u8])
                 .await
             {
@@ -1203,14 +1335,26 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                         &err,
                     ),
                 });
-            }
-            read_and_emit(s, generation, config_id::COMMUTING_IMMERSE, on_msg).await;
+                true
+            } else {
+                false
+            };
+            read_and_emit_after_write(
+                s,
+                generation,
+                config_id::COMMUTING_IMMERSE,
+                write_failed,
+                on_msg,
+            )
+            .await;
             read_and_emit(s, generation, config_id::NOISE_LEVEL, on_msg).await;
         }
         WorkerCommand::SetEqPreset(preset) => apply_eq_preset(s, generation, preset, on_msg).await,
         WorkerCommand::SaveCustomEq(bands) => match encode_set_custom_eq_value(&bands) {
             Ok(payload) => {
-                if let Err(err) = s.write_verified_config(config_id::CUSTOM_EQ, payload).await {
+                let write_failed = if let Err(err) =
+                    s.write_verified_config(config_id::CUSTOM_EQ, payload).await
+                {
                     on_msg(AppMessage::ErrorOccurred {
                         generation,
                         message: format_write_error(
@@ -1219,8 +1363,18 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                             &err,
                         ),
                     });
-                }
-                read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+                    true
+                } else {
+                    false
+                };
+                read_and_emit_after_write(
+                    s,
+                    generation,
+                    config_id::CUSTOM_EQ,
+                    write_failed,
+                    on_msg,
+                )
+                .await;
                 read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
             }
             Err(err) => {
@@ -1228,11 +1382,11 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                     generation,
                     message: err.to_string(),
                 });
-                read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+                read_and_emit_after_write(s, generation, config_id::CUSTOM_EQ, true, on_msg).await;
             }
         },
         WorkerCommand::ResetCustomEq => {
-            if let Err(err) = s
+            let write_failed = if let Err(err) = s
                 .write_verified_config(config_id::CUSTOM_EQ, RESET_CUSTOM_EQ_VALUE.to_vec())
                 .await
             {
@@ -1244,8 +1398,12 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                         &err,
                     ),
                 });
-            }
-            read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
+                true
+            } else {
+                false
+            };
+            read_and_emit_after_write(s, generation, config_id::CUSTOM_EQ, write_failed, on_msg)
+                .await;
             read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
         }
         WorkerCommand::SetSpatial {
@@ -1290,7 +1448,7 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
             }
         }
         WorkerCommand::SetSpatialAudioMode(mode) => {
-            if let Err(err) = s
+            let write_failed = if let Err(err) = s
                 .write_verified_config(config_id::DOLBY_AUDIO_SPATIAL_MODE, vec![mode as u8])
                 .await
             {
@@ -1298,8 +1456,18 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                     generation,
                     message: format!("Couldn't switch Audio mode ({err})"),
                 });
-            }
-            read_and_emit(s, generation, config_id::DOLBY_AUDIO_SPATIAL_MODE, on_msg).await;
+                true
+            } else {
+                false
+            };
+            read_and_emit_after_write(
+                s,
+                generation,
+                config_id::DOLBY_AUDIO_SPATIAL_MODE,
+                write_failed,
+                on_msg,
+            )
+            .await;
             if s.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG) {
                 read_and_emit(s, generation, config_id::SPATIAL_AUDIO_CONFIG, on_msg).await;
             }
@@ -1308,7 +1476,7 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
             }
         }
         WorkerCommand::SetScene(scene) => {
-            if let Err(err) = s
+            let write_failed = if let Err(err) = s
                 .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(scene))
                 .await
             {
@@ -1320,8 +1488,18 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                         &err,
                     ),
                 });
-            }
-            read_and_emit(s, generation, config_id::SCENE_RENDERING, on_msg).await;
+                true
+            } else {
+                false
+            };
+            read_and_emit_after_write(
+                s,
+                generation,
+                config_id::SCENE_RENDERING,
+                write_failed,
+                on_msg,
+            )
+            .await;
         }
         WorkerCommand::RenameDevice {
             name,
@@ -1499,17 +1677,22 @@ async fn apply_find_device<F: Fn(AppMessage)>(
             Some(t) => (true, t),
             None => (false, ctx.active_find_target.unwrap_or(FindTarget::Both)),
         };
-        match s.set_find_device(ringing, t).await {
-            Ok(()) => ctx.active_find_target = target,
+        let write_failed = match s.set_find_device(ringing, t).await {
+            Ok(()) => {
+                ctx.active_find_target = target;
+                false
+            }
             Err(err) => {
                 on_msg(AppMessage::FindDeviceFailed {
                     generation,
                     was_stopping: !ringing,
                     reason: err.to_string(),
                 });
+                true
             }
-        }
-        read_and_emit(s, generation, config_id::FIND_DEVICE, on_msg).await;
+        };
+        read_and_emit_after_write(s, generation, config_id::FIND_DEVICE, write_failed, on_msg)
+            .await;
     }
 }
 
@@ -1537,6 +1720,7 @@ async fn apply_eq_preset<F: Fn(AppMessage)>(
             s.write_verified_config(config_id::EQ_PRESET, vec![preset as u8])
                 .await
         };
+    let write_failed = write_res.is_err();
     if let Err(err) = write_res {
         on_msg(AppMessage::ErrorOccurred {
             generation,
@@ -1547,7 +1731,7 @@ async fn apply_eq_preset<F: Fn(AppMessage)>(
             ),
         });
     }
-    read_and_emit(s, generation, config_id::EQ_PRESET, on_msg).await;
+    read_and_emit_after_write(s, generation, config_id::EQ_PRESET, write_failed, on_msg).await;
     if preset == EqPreset::Personalized && s.is_config_verified(config_id::CUSTOM_EQ) {
         read_and_emit(s, generation, config_id::CUSTOM_EQ, on_msg).await;
     }
@@ -1644,9 +1828,12 @@ async fn handle_fit_notify<F: Fn(AppMessage)>(
         FitTestEvent::ReadyStartAudio => {
             fit_audio_fallback.clear();
             if !active.audio_started {
-                if let Err(err_code) = audio::play_fit_test_cue(ctx.connected_container_id) {
-                    tracing::warn!(err_code, "PlaySoundW failed while starting fit test cue");
-                }
+                let container_id = ctx.connected_container_id;
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err_code) = audio::play_fit_test_cue(container_id) {
+                        tracing::warn!(err_code, "fit test audio cue failed while starting");
+                    }
+                });
                 active.audio_started = true;
             }
         }
@@ -1812,4 +1999,51 @@ where
     F: Fn(AppMessage) + Send + Sync + 'static,
 {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buds_transport::TransportError;
+
+    #[test]
+    fn error_classifiers_and_formatters() {
+        assert!(is_unreachable_connect_error(&TransportError::Timeout(1000)));
+        assert!(is_unreachable_connect_error(&TransportError::GattStatus(
+            "Unreachable".into()
+        )));
+        assert!(!is_unreachable_connect_error(&TransportError::Protocol(
+            buds_protocol::ProtocolError::InvalidMagic
+        )));
+
+        assert!(
+            format_write_error("Low latency", "", &TransportError::Timeout(1000))
+                .contains("Low latency")
+        );
+        assert!(
+            format_config_write_error(
+                config_id::LOW_LATENCY,
+                &TransportError::RcspStatus {
+                    status: 1,
+                    params: Vec::new(),
+                }
+            )
+            .contains("end any active call")
+        );
+    }
+
+    #[tokio::test]
+    async fn debounce_slot_schedule_clear_and_take() {
+        let mut slot: DebounceSlot<u8> = DebounceSlot::new(Duration::from_millis(20));
+        assert!(slot.take().is_none());
+        slot.schedule(1);
+        slot.schedule(2);
+        slot.wait().await;
+        assert_eq!(slot.take(), Some(2));
+        assert!(slot.take().is_none());
+
+        slot.schedule(3);
+        slot.clear();
+        assert!(slot.take().is_none());
+    }
 }

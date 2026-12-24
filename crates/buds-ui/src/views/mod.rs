@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::bridge::{BluetoothBridge, SpatialSceneSync, WorkerCommand};
+use crate::bridge::{BluetoothBridge, PeerClear, SpatialSceneSync, WorkerCommand};
 use crate::notify::LowBatteryTracker;
 use crate::prefs::{ShortcutBinding, is_modifier_vk, vk_label};
 use crate::state::{
@@ -31,8 +31,8 @@ use buds_protocol::commands::{
     parse_wear_status,
 };
 use buds_protocol::models::{
-    BatterySnapshot, CommuteMode, EqBand, EqPreset, FindTarget, GestureActionValue, GestureSide,
-    NoiseMode, NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
+    BatterySnapshot, CommuteMode, EqBand, EqPreset, GestureActionValue, GestureSide, NoiseMode,
+    NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
     WearStatus,
 };
 use buds_transport::PairedDevice;
@@ -47,7 +47,7 @@ use windows_reactor::{
     VerticalAlignment, View, ViewContext, WindowConstraints, WindowPlacement, WindowVisuals, keyed,
 };
 
-const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(850);
+const SLIDER_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(150);
 const INFO_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(4);
 const BG_HOTKEY_IDLE_DISCONNECT: Duration = Duration::from_secs(5);
 const AUTO_CONNECT_MIN_BACKOFF_SECS: u64 = 15;
@@ -563,6 +563,7 @@ pub struct BudsDashboard {
     hook_attempts: u8,
     start_minimized: bool,
     in_background: bool,
+    hotkey_reg_failed: bool,
     pending_hotkey_cycles: u8,
     bg_idle_timer: Option<ComponentTimer>,
     bg_idle_gen: u64,
@@ -588,7 +589,9 @@ impl BudsDashboard {
 
     fn sync_tray_background(&self) {
         if let Some(tray) = &self.tray {
-            tray.set_background_enabled(self.state.prefs.needs_background());
+            let bg_needed = self.state.prefs.low_battery_notifications
+                || (self.state.prefs.active_noise_shortcut().is_some() && !self.hotkey_reg_failed);
+            tray.set_background_enabled(bg_needed);
             let editing_shortcut =
                 matches!(self.state.pending_dialog, Some(ConfirmDialog::EditShortcut));
             tray.set_hotkey(if editing_shortcut {
@@ -606,19 +609,21 @@ impl BudsDashboard {
         battery: BatterySnapshot,
     ) {
         if self.state.prefs.low_battery_notifications {
-            let device_image = self
+            let image_url = self
                 .state
                 .device_visual_cache
                 .get(device_key)
-                .and_then(|c| c.image_url.as_deref())
-                .and_then(crate::cloud::cached_image_path_for_toast);
-            let device_image_str = device_image.as_ref().and_then(|p| p.to_str());
+                .and_then(|c| c.image_url.clone());
             self.low_battery_tracker.evaluate(
                 device_key,
                 device_name,
                 battery,
                 window_icon_path(),
-                device_image_str,
+                || {
+                    image_url
+                        .as_deref()
+                        .and_then(crate::cloud::cached_image_path_for_toast)
+                },
             );
         }
     }
@@ -714,12 +719,12 @@ impl BudsDashboard {
             if self.can_switch_noise_mode() {
                 self.apply_noise_cycle_steps(1, ctx);
             } else {
-                self.pending_hotkey_cycles = self.pending_hotkey_cycles.saturating_add(1).min(3);
+                self.pending_hotkey_cycles = self.pending_hotkey_cycles.wrapping_add(1);
             }
             return;
         }
         if self.state.is_connecting() {
-            self.pending_hotkey_cycles = self.pending_hotkey_cycles.saturating_add(1).min(3);
+            self.pending_hotkey_cycles = self.pending_hotkey_cycles.wrapping_add(1);
             return;
         }
         let selected_connected = self.state.selected_device_id.as_deref().and_then(|id| {
@@ -1033,6 +1038,8 @@ impl BudsDashboard {
             AppMessage::EnteredForeground => self.enter_foreground(),
             AppMessage::HotkeyCycleNoise => self.handle_hotkey_cycle_noise(ctx),
             AppMessage::HotkeyRegistrationFailed => {
+                self.hotkey_reg_failed = true;
+                self.sync_tray_background();
                 let label = self
                     .state
                     .prefs
@@ -1054,21 +1061,21 @@ impl BudsDashboard {
                     self.disconnect_to_idle();
                 }
             }
-            AppMessage::ClearCache => match crate::cloud::clear_cache() {
-                Ok(()) => {
-                    self.state.device_visual_cache.clear();
-                    self.state.cloud_catalog = None;
-                    self.state.catalog_sync_done = false;
-                    self.state.cloud_device = None;
-                    self.state.device_image_url = None;
-                    self.state.device_image = DeviceImageState::Loading;
-                    self.send_worker(WorkerCommand::SyncCatalog);
-                    self.show_banner(ctx, BannerSeverity::Info, "Cached product data cleared.");
-                }
-                Err(err) => {
-                    self.show_banner(ctx, BannerSeverity::Error, err);
-                }
-            },
+            AppMessage::ClearCache => {
+                self.send_worker(WorkerCommand::ClearCache);
+            }
+            AppMessage::CacheCleared(Ok(())) => {
+                self.state.device_visual_cache.clear();
+                self.state.cloud_catalog = None;
+                self.state.catalog_sync_done = false;
+                self.state.cloud_device = None;
+                self.state.device_image_url = None;
+                self.state.device_image = DeviceImageState::Loading;
+                self.show_banner(ctx, BannerSeverity::Info, "Cached product data cleared.");
+            }
+            AppMessage::CacheCleared(Err(err)) => {
+                self.show_banner(ctx, BannerSeverity::Error, err);
+            }
             AppMessage::DismissBanner => self.clear_banner(),
             AppMessage::AutoDismissBanner(banner_gen) => {
                 if self.state.banner_generation == banner_gen {
@@ -1168,14 +1175,19 @@ impl BudsDashboard {
                 let clear_peer =
                     if enabled && id == config_id::SMART_DENOISE && self.state.auto_noise {
                         self.state.auto_noise = false;
-                        self.state
-                            .can_write_config(config_id::AUTO_NOISE)
-                            .then_some(config_id::AUTO_NOISE)
+                        if self.state.uses_legacy_adaptive_anc() {
+                            self.state.set_noise_level_for_mode(NoiseMode::Anc, 2);
+                            Some(PeerClear::LegacyAutoNoise)
+                        } else {
+                            self.state
+                                .can_write_config(config_id::AUTO_NOISE)
+                                .then_some(PeerClear::Config(config_id::AUTO_NOISE))
+                        }
                     } else if enabled && id == config_id::AUTO_NOISE && self.state.smart_denoise {
                         self.state.smart_denoise = false;
                         self.state
                             .can_write_config(config_id::SMART_DENOISE)
-                            .then_some(config_id::SMART_DENOISE)
+                            .then_some(PeerClear::Config(config_id::SMART_DENOISE))
                     } else {
                         None
                     };
@@ -1183,7 +1195,7 @@ impl BudsDashboard {
                 if is_legacy_auto_noise {
                     // APK `NoiseReductionVM.isAutoNoiseForOldStyle()` toggles Adaptive ANC via
                     // `0x0B` level `3` (on) / `2` (off) instead of `0x0025`.
-                    if let Some(peer_id) = clear_peer {
+                    if let Some(PeerClear::Config(peer_id)) = clear_peer {
                         self.send_worker(WorkerCommand::WriteConfig {
                             config_id: peer_id,
                             value: vec![0],
@@ -1366,11 +1378,13 @@ impl BudsDashboard {
                         match self.state.shortcut_draft {
                             None => {
                                 self.state.prefs.noise_shortcut = None;
+                                self.hotkey_reg_failed = false;
                                 self.state.prefs.save();
                                 self.clear_banner();
                             }
                             Some(binding) if binding.is_valid() => {
                                 self.state.prefs.noise_shortcut = Some(binding);
+                                self.hotkey_reg_failed = false;
                                 self.state.prefs.save();
                                 self.clear_banner();
                             }
@@ -1948,6 +1962,7 @@ impl BudsDashboard {
                     && has_battery
                     && let Some((ref key, ref name)) = matched_device
                 {
+                    self.low_battery_tracker.on_device_reconnected(key);
                     self.maybe_notify_low_battery(key, name, battery);
                 }
 
@@ -2110,6 +2125,7 @@ impl BudsDashboard {
                 value,
             } if generation == current_gen => {
                 self.state.verified_configs.insert(id);
+                self.state.confirmed_configs.insert(id, value.clone());
                 let dragging_noise = self
                     .last_noise_drag
                     .is_some_and(|t| t.elapsed() < SLIDER_DRAG_SUPPRESS_WINDOW);
@@ -2147,16 +2163,20 @@ impl BudsDashboard {
                 if id == config_id::WEAR_STATUS
                     && let (Some(target), Some(wear)) =
                         (self.state.find_ringing, self.state.wear_status)
+                    && wear.is_target_worn(target)
                 {
-                    let target_worn = match target {
-                        FindTarget::Left => wear.left_worn,
-                        FindTarget::Right => wear.right_worn,
-                        FindTarget::Both => wear.any_worn(),
-                    };
-                    if target_worn {
-                        self.state.find_ringing = None;
-                        self.send_worker(WorkerCommand::SetFindDevice(None));
-                    }
+                    self.state.find_ringing = None;
+                    self.send_worker(WorkerCommand::SetFindDevice(None));
+                }
+            }
+            AppMessage::ConfigRevert {
+                generation,
+                config_id: id,
+            } if generation == current_gen => {
+                if let Some(prev) = self.state.confirmed_configs.get(&id).cloned() {
+                    let _ = apply_config_update(&mut self.state, id, &prev, false, false, false);
+                    self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
+                    self.state.slider_revert_gen = self.state.slider_revert_gen.wrapping_add(1);
                 }
             }
             AppMessage::InitialProbeCompleted { generation } if generation == current_gen => {
@@ -2306,6 +2326,7 @@ impl Component for BudsDashboard {
             hook_attempts: 0,
             start_minimized,
             in_background,
+            hotkey_reg_failed: false,
             pending_hotkey_cycles: 0,
             bg_idle_timer: None,
             bg_idle_gen: 0,
@@ -2866,4 +2887,128 @@ fn apply_config_update(
         _ => {}
     }
     notice
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_mode_wear_warning_matrix() {
+        let none = WearStatus {
+            left_worn: false,
+            right_worn: false,
+            left_in_case: false,
+            right_in_case: false,
+        };
+        let one = WearStatus {
+            left_worn: true,
+            right_worn: false,
+            left_in_case: false,
+            right_in_case: false,
+        };
+        let both = WearStatus {
+            left_worn: true,
+            right_worn: true,
+            left_in_case: false,
+            right_in_case: false,
+        };
+
+        assert!(
+            noise_mode_wear_warning(NoiseMode::Anc, none, NoiseWearRequirement::BothEars).is_some()
+        );
+        assert!(
+            noise_mode_wear_warning(NoiseMode::Anc, one, NoiseWearRequirement::BothEars).is_some()
+        );
+        assert_eq!(
+            noise_mode_wear_warning(NoiseMode::Anc, both, NoiseWearRequirement::BothEars),
+            None
+        );
+        assert_eq!(
+            noise_mode_wear_warning(NoiseMode::Anc, one, NoiseWearRequirement::OneEar),
+            None
+        );
+        assert_eq!(
+            noise_mode_wear_warning(NoiseMode::Transparency, one, NoiseWearRequirement::BothEars),
+            None
+        );
+        assert_eq!(
+            noise_mode_wear_warning(NoiseMode::Off, none, NoiseWearRequirement::BothEars),
+            None
+        );
+        assert_eq!(
+            noise_mode_wear_warning(NoiseMode::Anc, none, NoiseWearRequirement::None),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_config_update_handles_bools_spatial_commute_and_rename_guard() {
+        let mut st = AppState {
+            initial_probe_done: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            apply_config_update(
+                &mut st,
+                config_id::LOW_LATENCY,
+                &[0x01],
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert!(st.low_latency);
+
+        // Commute turning off with cause == 0 emits an info notice.
+        st.commute_mode = CommuteMode::Flight;
+        let notice = apply_config_update(
+            &mut st,
+            config_id::COMMUTING_IMMERSE,
+            &[0x00, 0x00],
+            false,
+            false,
+            false,
+        );
+        assert!(notice.is_some());
+        assert_eq!(st.commute_mode, CommuteMode::Off);
+
+        // Disabling Spatial Audio clears active scene.
+        st.scene = Some(SoundScene::Music);
+        let _ = apply_config_update(
+            &mut st,
+            config_id::SPATIAL_AUDIO_CONFIG,
+            &[0x00],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(st.scene, None);
+
+        // DEVICE_NAME is ignored while rename_in_flight == true.
+        st.device_name = "New Name".into();
+        st.rename_in_flight = true;
+        let _ = apply_config_update(
+            &mut st,
+            config_id::DEVICE_NAME,
+            b"Old Name\0",
+            false,
+            false,
+            false,
+        );
+        assert_eq!(st.device_name, "New Name");
+
+        st.rename_in_flight = false;
+        let _ = apply_config_update(
+            &mut st,
+            config_id::DEVICE_NAME,
+            b"Confirmed Name\0",
+            false,
+            false,
+            false,
+        );
+        assert_eq!(st.device_name, "Confirmed Name");
+    }
 }

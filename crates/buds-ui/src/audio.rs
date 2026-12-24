@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -24,7 +24,36 @@ mod imp {
 
     struct PlaybackHandle {
         stop: Arc<AtomicBool>,
+        exited: Arc<(Mutex<bool>, Condvar)>,
         thread: JoinHandle<()>,
+    }
+
+    impl PlaybackHandle {
+        fn join_bounded(self, timeout: Duration) {
+            self.stop.store(true, Ordering::Release);
+            let (lock, cvar) = &*self.exited;
+            let exited = if let Ok(mut guard) = lock.lock() {
+                let deadline = Instant::now() + timeout;
+                while !*guard {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match cvar.wait_timeout(guard, rem) {
+                        Ok((g, _)) => guard = g,
+                        Err(e) => guard = e.into_inner().0,
+                    }
+                }
+                *guard
+            } else {
+                false
+            };
+            if exited {
+                let _ = self.thread.join();
+            } else {
+                tracing::warn!("fit-test audio thread did not exit within timeout; detaching");
+            }
+        }
     }
 
     struct AudioState {
@@ -353,6 +382,7 @@ mod imp {
     /// Starts asynchronous looping playback of the embedded ear-tip fit test audio cue,
     /// targeting the active audio render endpoint matching `target_container_id` when available
     /// and falling back to Windows' default output (`WAVE_MAPPER`).
+    #[allow(clippy::too_many_lines)]
     pub fn play_fit_test_cue(target_container_id: Option<u128>) -> Result<(), u32> {
         let stop = Arc::new(AtomicBool::new(false));
         let (prev, my_gen) = {
@@ -369,17 +399,23 @@ mod imp {
             (state.active.take(), state.generation)
         };
         if let Some(handle) = prev {
-            handle.stop.store(true, Ordering::Release);
-            let _ = handle.thread.join();
+            handle.join_bounded(Duration::from_millis(500));
         }
 
         let stop_bg = Arc::clone(&stop);
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_bg = Arc::clone(&exited);
         let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), u32>>(1);
         let Ok(thread) = thread::Builder::new()
             .name("buds-fit-test-audio".into())
             .spawn(move || {
                 if let Err(code) = run_waveout_loop(target_container_id, &stop_bg, &start_tx) {
                     tracing::warn!(code, "fit-test waveOut playback failed");
+                }
+                let (lock, cvar) = &*exited_bg;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
                 }
             })
         else {
@@ -407,7 +443,11 @@ mod imp {
                     let _ = thread.join();
                     return Err(0);
                 }
-                state.active = Some(PlaybackHandle { stop, thread });
+                state.active = Some(PlaybackHandle {
+                    stop,
+                    exited,
+                    thread,
+                });
                 Ok(())
             }
             Ok(Err(code)) => {
@@ -432,9 +472,18 @@ mod imp {
                 }
                 if state.shutting_down || state.generation != my_gen || state.active.is_some() {
                     drop(state);
-                    let _ = thread.join();
+                    PlaybackHandle {
+                        stop,
+                        exited,
+                        thread,
+                    }
+                    .join_bounded(Duration::from_millis(500));
                 } else {
-                    state.active = Some(PlaybackHandle { stop, thread });
+                    state.active = Some(PlaybackHandle {
+                        stop,
+                        exited,
+                        thread,
+                    });
                 }
                 Err(1)
             }
@@ -469,8 +518,7 @@ mod imp {
             state.active.take()
         };
         if let Some(handle) = prev {
-            handle.stop.store(true, Ordering::Release);
-            let _ = handle.thread.join();
+            handle.join_bounded(Duration::from_millis(500));
         }
     }
 
@@ -660,6 +708,61 @@ mod imp {
             return None;
         }
         u128::from_str_radix(&hex, 16).ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_embedded_fit_test_wav_and_rejects_invalid() {
+            let wav = parse_pcm_wav(FIT_TEST_WAV).expect("embedded fit test WAV must parse");
+            assert!(wav.channels >= 1);
+            assert!(wav.sample_rate >= 8_000);
+            assert_eq!(wav.bits_per_sample, 16);
+            assert_ne!(wav.data, [] as [u8; 0]);
+
+            assert!(parse_pcm_wav(b"not a wav").is_none());
+            assert!(parse_pcm_wav(b"RIFF\x00\x00\x00\x00WAVE").is_none());
+        }
+
+        #[test]
+        fn looping_pcm_and_fade_out_and_guid_parser() {
+            let src = [1u8, 2, 3, 4];
+            let mut dst = [0u8; 10];
+            let mut cursor = 0usize;
+            fill_looping_pcm(&src, &mut cursor, &mut dst);
+            assert_eq!(dst, [1, 2, 3, 4, 1, 2, 3, 4, 1, 2]);
+            assert_eq!(cursor, 2);
+
+            // Stereo 16-bit fade-out: 4 frames (16 bytes), all samples = 1000.
+            let mut pcm = Vec::new();
+            for _ in 0..8 {
+                pcm.extend_from_slice(&1000i16.to_le_bytes());
+            }
+            apply_linear_fade_out_i16(&mut pcm, 2);
+            let samples: Vec<i16> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect();
+            // Linear fade across 4 frames: 3/4 -> 2/4 -> 1/4 -> exact 0, stereo L == R per frame.
+            assert_eq!(samples[0], 750);
+            assert_eq!(samples[1], 750);
+            assert_eq!(samples[2], 500);
+            assert_eq!(samples[4], 250);
+            assert_eq!(samples[6], 0);
+            assert_eq!(samples[7], 0);
+            assert_eq!(samples[2], samples[3]);
+            assert_eq!(samples[4], samples[5]);
+
+            assert_eq!(
+                parse_guid_u128("{8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}"),
+                Some(0x8c7e_d206_3f8a_4827_b3ab_ae9e_1fae_fc6c)
+            );
+            assert_eq!(parse_guid_u128("not-a-guid"), None);
+        }
     }
 }
 

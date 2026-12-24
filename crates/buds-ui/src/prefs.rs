@@ -151,8 +151,16 @@ impl AppPrefs {
 
     pub fn load() -> Self {
         let mut prefs = prefs_path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .and_then(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                match serde_json::from_str::<Self>(&raw) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        tracing::warn!(%err, path = %path.display(), "failed to parse prefs.json; using defaults");
+                        None
+                    }
+                }
+            })
             .unwrap_or_default();
         prefs.start_with_windows = is_start_with_windows_registered();
         prefs
@@ -325,4 +333,77 @@ pub fn sync_start_with_windows(enabled: bool) -> Result<(), String> {
         let _ = RegCloseKey(key);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_binding_validation_and_labels() {
+        let valid = ShortcutBinding {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            vk: u32::from(b'N'),
+        };
+        assert!(valid.has_modifier());
+        assert!(valid.is_valid());
+        assert_eq!(valid.key_labels(), vec!["Ctrl", "Alt", "N"]);
+        assert_eq!(valid.label(), "Ctrl + Alt + N");
+
+        let no_mod = ShortcutBinding {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: u32::from(b'N'),
+        };
+        assert!(!no_mod.has_modifier());
+        assert!(!no_mod.is_valid());
+
+        let modifier_only = ShortcutBinding {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: 0x11, // VK_CONTROL
+        };
+        assert!(is_modifier_vk(0x11));
+        assert!(!modifier_only.is_valid());
+        assert_eq!(vk_label(0x70).as_deref(), Some("F1"));
+        assert_eq!(vk_label(0x7B).as_deref(), Some("F12"));
+        assert_eq!(vk_label(0x60).as_deref(), Some("Num 0"));
+        assert_eq!(vk_label(0x00), None);
+    }
+
+    #[test]
+    fn app_prefs_needs_background_and_serde_roundtrip() {
+        let mut prefs = AppPrefs::default();
+        assert!(!prefs.needs_background());
+        assert_eq!(prefs.active_noise_shortcut(), None);
+
+        prefs.low_battery_notifications = true;
+        assert!(prefs.needs_background());
+
+        prefs.low_battery_notifications = false;
+        prefs.noise_shortcut = Some(ShortcutBinding {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            vk: u32::from(b'A'),
+        });
+        assert!(prefs.needs_background());
+        assert!(prefs.active_noise_shortcut().is_some());
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: AppPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.noise_shortcut, prefs.noise_shortcut);
+        assert_eq!(
+            back.low_battery_notifications,
+            prefs.low_battery_notifications
+        );
+    }
 }

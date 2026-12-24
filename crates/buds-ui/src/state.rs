@@ -173,6 +173,9 @@ pub struct AppState {
 
     // Read-verified config IDs for the current session
     pub verified_configs: HashSet<u16>,
+    /// Last firmware-confirmed raw payload per `config_id` in the active session, used to roll back
+    /// optimistic UI mutations if both a config write and its follow-up readback fail.
+    pub confirmed_configs: HashMap<u16, Vec<u8>>,
     pub initial_probe_done: bool,
 
     // Noise control
@@ -262,6 +265,7 @@ impl Default for AppState {
             wear_status: None,
             bluetooth_96k_blocked: false,
             verified_configs: HashSet::new(),
+            confirmed_configs: HashMap::new(),
             initial_probe_done: false,
             noise_mode: NoiseMode::Off,
             anc_level: 0,
@@ -359,6 +363,7 @@ impl AppState {
         self.wear_status = None;
         self.bluetooth_96k_blocked = false;
         self.verified_configs.clear();
+        self.confirmed_configs.clear();
         self.initial_probe_done = false;
         self.noise_mode = NoiseMode::Off;
         self.anc_level = 0;
@@ -804,6 +809,7 @@ pub enum AppMessage {
     ShortcutKeyPressed(KeyEventInfo),
     SetLowBatteryNotifications(bool),
     ClearCache,
+    CacheCleared(Result<(), String>),
 
     // Tray & background lifecycle
     HookMainWindow,
@@ -934,6 +940,10 @@ pub enum AppMessage {
         config_id: u16,
         value: Vec<u8>,
     },
+    ConfigRevert {
+        generation: u64,
+        config_id: u16,
+    },
     InitialProbeCompleted {
         generation: u64,
     },
@@ -981,10 +991,16 @@ fn load_ui_prefs() -> UiPrefs {
     let Some(path) = ui_prefs_path() else {
         return UiPrefs::default();
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = std::fs::read_to_string(&path) else {
         return UiPrefs::default();
     };
-    serde_json::from_str::<UiPrefs>(&raw).unwrap_or_default()
+    match serde_json::from_str::<UiPrefs>(&raw) {
+        Ok(prefs) => prefs,
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "failed to parse ui_prefs.json; using defaults");
+            UiPrefs::default()
+        }
+    }
 }
 
 pub fn save_ui_prefs(prefs: &UiPrefs) {
@@ -993,5 +1009,50 @@ pub fn save_ui_prefs(prefs: &UiPrefs) {
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
         crate::cloud::atomic_write(&path, &bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_window_placement_validation() {
+        let ok = SavedWindowPlacement {
+            x: 100,
+            y: 100,
+            width: 900,
+            height: 700,
+            maximized: false,
+        };
+        assert!(ok.is_valid());
+
+        let too_small = SavedWindowPlacement { width: 100, ..ok };
+        assert!(!too_small.is_valid());
+
+        let offscreen = SavedWindowPlacement { x: -50_000, ..ok };
+        assert!(!offscreen.is_valid());
+    }
+
+    #[test]
+    fn app_state_reset_clears_session_and_confirmed_configs() {
+        let mut st = AppState::default();
+        st.verified_configs.insert(config_id::LOW_LATENCY);
+        st.confirmed_configs
+            .insert(config_id::LOW_LATENCY, vec![0x01]);
+        st.low_latency = true;
+        st.device_image_url = Some("https://example.com/buds.png".into());
+
+        st.reset_device_state(true);
+        assert!(st.verified_configs.is_empty());
+        assert!(st.confirmed_configs.is_empty());
+        assert!(!st.low_latency);
+        assert_eq!(
+            st.device_image_url.as_deref(),
+            Some("https://example.com/buds.png")
+        );
+
+        st.reset_device_state(false);
+        assert_eq!(st.device_image_url, None);
     }
 }

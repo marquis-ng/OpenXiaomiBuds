@@ -444,7 +444,7 @@ fn battery_column(label: &str, reading: BatteryCell, col: i32, is_light_theme: b
     let low_battery = available && !charging && pct <= LOW_BATTERY_PERCENT;
     let pct_text = reading
         .percent
-        .map_or_else(|| "—".to_string(), |p| format!("{p}%"));
+        .map_or_else(|| "—".to_string(), |p| format!("{}%", p.min(100)));
 
     let mut value_items: Vec<View> = vec![
         TextBlock::new()

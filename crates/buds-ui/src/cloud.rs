@@ -295,10 +295,19 @@ fn pad_image_to_square_png(input_bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Loads cached per-device visual metadata (`device_id -> CachedDeviceVisual`).
 pub fn load_device_cache() -> HashMap<String, CachedDeviceVisual> {
-    device_cache_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let Some(path) = device_cache_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(cache) => cache,
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "failed to parse device_cache.json; using empty cache");
+            HashMap::new()
+        }
+    }
 }
 
 /// Atomically persists per-device visual metadata to `%LOCALAPPDATA%\OpenXiaomiBuds\device_cache.json`.
@@ -311,7 +320,7 @@ pub fn save_device_cache(cache: &HashMap<String, CachedDeviceVisual>) {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -703,4 +712,47 @@ fn winhttp_request(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_magic_detection_and_hash_and_url_encoding() {
+        assert_eq!(
+            image_extension(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]),
+            Some("png")
+        );
+        assert_eq!(
+            image_extension(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Some("jpg")
+        );
+        assert_eq!(image_extension(b"RIFF\x00\x00\x00\x00WEBP"), Some("webp"));
+        assert_eq!(image_extension(b"GIF89a000000"), Some("gif"));
+        assert!(!looks_like_image(b"not an image"));
+
+        assert_eq!(fnv1a_64(b"hello"), fnv1a_64(b"hello"));
+        assert_ne!(fnv1a_64(b"hello"), fnv1a_64(b"world"));
+
+        assert_eq!(
+            url_encode_form_value("a-b_c.d~e f+g&h=i"),
+            "a-b_c.d~e%20f%2Bg%26h%3Di"
+        );
+    }
+
+    #[test]
+    fn atomic_write_creates_and_overwrites_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "openxiaomibuds_test_{}_{}",
+            std::process::id(),
+            fnv1a_64(b"atomic_write")
+        ));
+        let target = dir.join("nested").join("test.json");
+        atomic_write(&target, b"first");
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        atomic_write(&target, b"second");
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

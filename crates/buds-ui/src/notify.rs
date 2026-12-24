@@ -93,14 +93,19 @@ impl LowBatteryTracker {
 
     /// Evaluates a fresh `BatterySnapshot` for `device_key` and sends a single coalesced
     /// Windows Toast notification if any slot crossed into a stricter low-battery tier.
-    pub fn evaluate(
+    ///
+    /// `resolve_device_image` is invoked lazily **only** when a notification will actually be sent,
+    /// avoiding disk I/O or WIC transcoding on routine battery updates.
+    pub fn evaluate<F>(
         &mut self,
         device_key: &str,
         device_name: &str,
         battery: BatterySnapshot,
         icon_path: Option<&str>,
-        device_image_path: Option<&str>,
-    ) {
+        resolve_device_image: F,
+    ) where
+        F: FnOnce() -> Option<std::path::PathBuf>,
+    {
         let entry = self.devices.entry(device_key.to_string()).or_default();
         let mut next = *entry;
         let mut newly_low: Vec<(&'static str, &'static str, u8)> = Vec::new();
@@ -125,6 +130,8 @@ impl LowBatteryTracker {
 
         let body = format_low_battery_body(&newly_low);
         let tag = device_toast_tag(device_key);
+        let device_image = resolve_device_image();
+        let device_image_path = device_image.as_ref().and_then(|p| p.to_str());
         match show_toast(
             device_name,
             &body,
@@ -175,19 +182,19 @@ fn check_slot(cell: BatteryCell, current_tier: &mut AlertTier) -> Option<u8> {
 /// Concise body text designed to fit comfortably on one collapsed line in Windows 11
 /// Notification Center alongside a 48x48 `appLogoOverride` thumbnail.
 fn format_low_battery_body(items: &[(&'static str, &'static str, u8)]) -> String {
+    let any_critical = items.iter().any(|(_, _, p)| *p <= CRITICAL_BATTERY_PERCENT);
+    let level = if any_critical {
+        "critically low"
+    } else {
+        "low"
+    };
     match items {
-        [(full, _, pct)] => {
-            if *pct <= CRITICAL_BATTERY_PERCENT {
-                format!("{full} is critically low ({pct}%)")
-            } else {
-                format!("{full} is low ({pct}%)")
-            }
-        }
+        [(full, _, pct)] => format!("{full} is {level} ({pct}%)"),
         [(_, short1, p1), (_, short2, p2)] => {
-            format!("{short1} ({p1}%) and {short2} ({p2}%) are low")
+            format!("{short1} ({p1}%) and {short2} ({p2}%) are {level}")
         }
         [(_, short1, p1), (_, short2, p2), (_, short3, p3), ..] => {
-            format!("{short1} {p1}%, {short2} {p2}%, {short3} {p3}% low")
+            format!("{short1} {p1}%, {short2} {p2}%, {short3} {p3}% {level}")
         }
         [] => String::new(),
     }
@@ -195,12 +202,7 @@ fn format_low_battery_body(items: &[(&'static str, &'static str, u8)]) -> String
 
 /// Deterministic 16-character hex tag per device (fits all Windows 10/11 `ToastNotification::SetTag` limits).
 fn device_toast_tag(device_key: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in device_key.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", crate::cloud::fnv1a_64(device_key.as_bytes()))
 }
 
 fn escape_xml(input: &str) -> String {
@@ -342,4 +344,170 @@ fn show_toast(
     let notifier =
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
     notifier.Show(&toast)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_tier_boundaries_and_check_slot_hysteresis() {
+        assert_eq!(AlertTier::for_percent(0), AlertTier::VeryLow);
+        assert_eq!(AlertTier::for_percent(5), AlertTier::VeryLow);
+        assert_eq!(AlertTier::for_percent(6), AlertTier::Critical);
+        assert_eq!(AlertTier::for_percent(10), AlertTier::Critical);
+        assert_eq!(AlertTier::for_percent(11), AlertTier::Low);
+        assert_eq!(AlertTier::for_percent(20), AlertTier::Low);
+        assert_eq!(AlertTier::for_percent(21), AlertTier::None);
+        assert_eq!(AlertTier::for_percent(100), AlertTier::None);
+
+        let mut tier = AlertTier::None;
+        // Crossing 20% triggers once.
+        assert_eq!(
+            check_slot(
+                BatteryCell {
+                    percent: Some(20),
+                    charging: Some(false)
+                },
+                &mut tier
+            ),
+            Some(20)
+        );
+        assert_eq!(tier, AlertTier::Low);
+        // Same tier doesn't re-trigger.
+        assert_eq!(
+            check_slot(
+                BatteryCell {
+                    percent: Some(15),
+                    charging: Some(false)
+                },
+                &mut tier
+            ),
+            None
+        );
+        // Dropping to 10% triggers stricter tier.
+        assert_eq!(
+            check_slot(
+                BatteryCell {
+                    percent: Some(10),
+                    charging: Some(false)
+                },
+                &mut tier
+            ),
+            Some(10)
+        );
+        assert_eq!(tier, AlertTier::Critical);
+        // Rising to 24% stays below reset hysteresis (25%).
+        assert_eq!(
+            check_slot(
+                BatteryCell {
+                    percent: Some(24),
+                    charging: Some(false)
+                },
+                &mut tier
+            ),
+            None
+        );
+        assert_eq!(tier, AlertTier::Critical);
+        // Charging resets tier to None.
+        assert_eq!(
+            check_slot(
+                BatteryCell {
+                    percent: Some(10),
+                    charging: Some(true)
+                },
+                &mut tier
+            ),
+            None
+        );
+        assert_eq!(tier, AlertTier::None);
+        // Recharging to >= 25% also resets tier.
+        tier = AlertTier::VeryLow;
+        assert_eq!(
+            check_slot(
+                BatteryCell {
+                    percent: Some(25),
+                    charging: Some(false)
+                },
+                &mut tier
+            ),
+            None
+        );
+        assert_eq!(tier, AlertTier::None);
+    }
+
+    #[test]
+    fn format_low_battery_body_and_xml_and_uri_helpers() {
+        assert_eq!(format_low_battery_body(&[]), "");
+        assert_eq!(
+            format_low_battery_body(&[("Left earphone", "Left", 20)]),
+            "Left earphone is low (20%)"
+        );
+        assert_eq!(
+            format_low_battery_body(&[("Left earphone", "Left", 10)]),
+            "Left earphone is critically low (10%)"
+        );
+        assert_eq!(
+            format_low_battery_body(&[
+                ("Left earphone", "Left", 20),
+                ("Right earphone", "Right", 15),
+            ]),
+            "Left (20%) and Right (15%) are low"
+        );
+        assert_eq!(
+            format_low_battery_body(&[
+                ("Left earphone", "Left", 20),
+                ("Right earphone", "Right", 5),
+            ]),
+            "Left (20%) and Right (5%) are critically low"
+        );
+        assert_eq!(
+            format_low_battery_body(&[
+                ("Left earphone", "Left", 10),
+                ("Right earphone", "Right", 20),
+                ("Charging case", "Case", 15),
+            ]),
+            "Left 10%, Right 20%, Case 15% critically low"
+        );
+
+        assert_eq!(
+            escape_xml("A & <B> \"C\" 'D'\x07"),
+            "A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos;"
+        );
+        assert_eq!(device_toast_tag("dev-1").len(), 16);
+        assert_eq!(
+            file_uri_from_path(r"C:\Users\My User\a#b?c.png"),
+            "file:///C:/Users/My%20User/a%23b%3Fc.png"
+        );
+        assert_eq!(
+            file_uri_from_path(r"\\?\C:\foo\bar.png"),
+            "file:///C:/foo/bar.png"
+        );
+    }
+
+    #[test]
+    fn evaluate_skips_image_resolver_when_battery_is_healthy() {
+        // Regression for B2: image resolver must NOT run when no slot crossed a low-battery threshold.
+        let mut tracker = LowBatteryTracker::default();
+        let mut resolved = false;
+        let healthy = BatterySnapshot {
+            left: BatteryCell {
+                percent: Some(80),
+                charging: Some(false),
+            },
+            right: BatteryCell {
+                percent: Some(85),
+                charging: Some(false),
+            },
+            case: BatteryCell {
+                percent: Some(90),
+                charging: Some(false),
+            },
+        };
+        tracker.evaluate("dev-1", "Buds", healthy, None, || {
+            resolved = true;
+            None
+        });
+        assert!(!resolved);
+    }
 }
