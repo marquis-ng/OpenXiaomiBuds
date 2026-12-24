@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::TransportError;
 
+#[cfg(windows)]
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Active channel-backed Classic RFCOMM/SPP session link.
@@ -66,7 +67,6 @@ impl SppSessionLink {
         _data: &[u8],
         _timeout: Duration,
     ) -> Result<(), TransportError> {
-        let _ = DEFAULT_WRITE_TIMEOUT;
         Err(TransportError::UnsupportedPlatform)
     }
 

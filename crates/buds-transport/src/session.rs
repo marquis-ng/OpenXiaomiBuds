@@ -150,7 +150,14 @@ impl BudsSession {
         let mut ble_err = None;
         let mut ble_retried = false;
         if let Some(ble_addr) = device.ble_address {
-            match Self::connect_ble_address_inner(ble_addr, events_tx.clone(), true).await {
+            match Self::connect_ble_with_retry(
+                move || BleGattLink::connect_by_address(ble_addr),
+                "address",
+                events_tx.clone(),
+                true,
+            )
+            .await
+            {
                 Ok(ready) => return Ok(ready),
                 Err((err, did_retry)) => {
                     ble_retried |= did_retry;
@@ -162,7 +169,15 @@ impl BudsSession {
         let skip_dup_ble_id = device.ble_address.is_some()
             && device.ble_id.as_deref().and_then(parse_mac_from_device_id) == device.ble_address;
         if !skip_dup_ble_id && let Some(ble_id) = &device.ble_id {
-            match Self::connect_ble_inner(ble_id, events_tx.clone(), !ble_retried).await {
+            let dev_id = ble_id.clone();
+            match Self::connect_ble_with_retry(
+                move || BleGattLink::connect_by_id(&dev_id),
+                "paired ID",
+                events_tx.clone(),
+                !ble_retried,
+            )
+            .await
+            {
                 Ok(ready) => return Ok(ready),
                 Err((err, _)) => {
                     tracing::warn!(%err, "BLE GATT connect by paired ID failed; trying Classic SPP fallback");
@@ -192,77 +207,33 @@ impl BudsSession {
         }))
     }
 
-    /// Connects over BLE GATT (`0xAF00`), runs raw mutual authentication,
-    /// queries `GET_TARGET_INFO`, and returns the ready session.
-    pub async fn connect_ble(
-        device_id: &str,
-        events_tx: mpsc::UnboundedSender<SessionEvent>,
-    ) -> Result<(Self, TargetInfo), TransportError> {
-        Self::connect_ble_inner(device_id, events_tx, true)
-            .await
-            .map_err(|(err, _)| err)
-    }
-
-    async fn connect_ble_inner(
-        device_id: &str,
+    async fn connect_ble_with_retry<F>(
+        connect: F,
+        label: &'static str,
         events_tx: mpsc::UnboundedSender<SessionEvent>,
         allow_retry: bool,
-    ) -> Result<(Self, TargetInfo), (TransportError, bool)> {
+    ) -> Result<(Self, TargetInfo), (TransportError, bool)>
+    where
+        F: Fn() -> Result<(BleGattLink, mpsc::UnboundedReceiver<Vec<u8>>), TransportError>
+            + Send
+            + Sync
+            + 'static,
+    {
         // Retry once on transient unreachable/timeout WinRT GATT connect failures.
-        let dev_id = device_id.to_owned();
-        let first = tokio::task::spawn_blocking(move || BleGattLink::connect_by_id(&dev_id))
+        let connect = std::sync::Arc::new(connect);
+        let first_connect = std::sync::Arc::clone(&connect);
+        let first = tokio::task::spawn_blocking(move || first_connect())
             .await
             .map_err(|e| (TransportError::Platform(e.to_string()), false))?;
         let (link, rx, did_retry) = match first {
-            Ok(ok) => (ok.0, ok.1, false),
+            Ok((link, rx)) => (link, rx, false),
             Err(err) if allow_retry && is_transient_ble_connect_err(&err) => {
-                tracing::warn!(%err, "transient BLE GATT connect error; retrying once");
+                tracing::warn!(%err, target = label, "transient BLE GATT connect error; retrying once");
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                let dev_id = device_id.to_owned();
-                let second =
-                    tokio::task::spawn_blocking(move || BleGattLink::connect_by_id(&dev_id))
-                        .await
-                        .map_err(|e| (TransportError::Platform(e.to_string()), true))?
-                        .map_err(|e| (e, true))?;
-                (second.0, second.1, true)
-            }
-            Err(err) => return Err((err, false)),
-        };
-        Self::finish_ble_handshake(link, rx, events_tx)
-            .await
-            .map_err(|e| (e, did_retry))
-    }
-
-    /// Connects over BLE GATT (`0xAF00`) directly to a live 48-bit BLE address.
-    pub async fn connect_ble_address(
-        ble_address: u64,
-        events_tx: mpsc::UnboundedSender<SessionEvent>,
-    ) -> Result<(Self, TargetInfo), TransportError> {
-        Self::connect_ble_address_inner(ble_address, events_tx, true)
-            .await
-            .map_err(|(err, _)| err)
-    }
-
-    async fn connect_ble_address_inner(
-        ble_address: u64,
-        events_tx: mpsc::UnboundedSender<SessionEvent>,
-        allow_retry: bool,
-    ) -> Result<(Self, TargetInfo), (TransportError, bool)> {
-        let first =
-            tokio::task::spawn_blocking(move || BleGattLink::connect_by_address(ble_address))
-                .await
-                .map_err(|e| (TransportError::Platform(e.to_string()), false))?;
-        let (link, rx, did_retry) = match first {
-            Ok(ok) => (ok.0, ok.1, false),
-            Err(err) if allow_retry && is_transient_ble_connect_err(&err) => {
-                tracing::warn!(%err, "transient BLE GATT address connect error; retrying once");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let second = tokio::task::spawn_blocking(move || {
-                    BleGattLink::connect_by_address(ble_address)
-                })
-                .await
-                .map_err(|e| (TransportError::Platform(e.to_string()), true))?
-                .map_err(|e| (e, true))?;
+                let second = tokio::task::spawn_blocking(move || connect())
+                    .await
+                    .map_err(|e| (TransportError::Platform(e.to_string()), true))?
+                    .map_err(|e| (e, true))?;
                 (second.0, second.1, true)
             }
             Err(err) => return Err((err, false)),
@@ -358,7 +329,7 @@ impl BudsSession {
         let initial_frames = if trailing.is_empty() {
             Vec::new()
         } else {
-            decoder.push(&trailing).unwrap_or_default()
+            decoder.push(&trailing)
         };
 
         let mut session = Self {
@@ -395,7 +366,7 @@ impl BudsSession {
     /// Connects over Classic RFCOMM/SPP, runs framed `0x50`/`0x51` mutual
     /// authentication, queries `GET_TARGET_INFO`, and returns the ready session.
     #[allow(clippy::too_many_lines)]
-    pub async fn connect_spp(
+    async fn connect_spp(
         edr_addr: u64,
         events_tx: mpsc::UnboundedSender<SessionEvent>,
     ) -> Result<(Self, TargetInfo), TransportError> {
@@ -449,14 +420,7 @@ impl BudsSession {
 
             match tokio::time::timeout(wait_limit, rx.recv()).await {
                 Ok(Some(chunk)) => {
-                    let frames = match decoder.push(&chunk) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            tracing::warn!(%err, "SPP auth frame decode error");
-                            auth_err = Some(TransportError::Protocol(err));
-                            break;
-                        }
-                    };
+                    let frames = decoder.push(&chunk);
                     let mut frame_iter = frames.into_iter();
                     while let Some(frame) = frame_iter.next() {
                         match auth.on_frame(&frame) {
@@ -684,7 +648,7 @@ impl BudsSession {
                 };
 
                 let mut matched: Option<Result<RcspFrame, TransportError>> = None;
-                for incoming in self.decoder.push(&chunk)? {
+                for incoming in self.decoder.push(&chunk) {
                     if incoming.is_command() {
                         self.handle_unsolicited(&incoming)?;
                         continue;
@@ -775,7 +739,7 @@ impl BudsSession {
     /// config notifications) while the session is idle. Cancel-safe for use inside `tokio::select!`.
     pub async fn recv_unsolicited(&mut self) -> Result<(), TransportError> {
         let chunk = self.rx.recv().await.ok_or(TransportError::Closed)?;
-        for incoming in self.decoder.push(&chunk)? {
+        for incoming in self.decoder.push(&chunk) {
             if incoming.is_command() {
                 self.handle_unsolicited(&incoming)?;
             }

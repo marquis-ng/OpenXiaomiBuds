@@ -49,9 +49,6 @@ pub const UUID_SPP_FALLBACK_ORDER: [u128; 3] = [
 /// 16-bit BLE Service Data UUID (`0xFD2D`, wire little-endian `[0x2D, 0xFD]`).
 pub const UUID_BLE_ADVERT_FD2D: u16 = 0xFD2D;
 
-/// Requested BLE ATT MTU (`0x0200` = 512 bytes).
-pub const REQUESTED_ATT_MTU: u16 = 512;
-
 /// Default RCSP command timeout in milliseconds (`0x07D0` = 2000 ms).
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 2_000;
 

@@ -117,10 +117,7 @@ impl PassiveAdvertWatcher {
                                 if reader.ReadBytes(&mut bytes).is_err() {
                                     continue;
                                 }
-                                if bytes[0] == 0x2D
-                                    && bytes[1] == 0xFD
-                                    && let Ok(parsed) = FastConnectAdvert::parse(&bytes)
-                                {
+                                if let Ok(parsed) = FastConnectAdvert::parse(&bytes) {
                                     let _ = tx.send(AdvertEvent {
                                         ble_address,
                                         rssi_dbm,
@@ -147,11 +144,8 @@ impl PassiveAdvertWatcher {
                                 if reader.ReadBytes(&mut bytes).is_err() {
                                     continue;
                                 }
-                                if u16::from_be_bytes([bytes[0], bytes[1]]) != 0x038F
-                                    && matches!(bytes[2], 0x16 | 0x17)
-                                    && bytes[3] == 0x01
-                                    && let Ok(parsed) =
-                                        FastConnectAdvert::parse_manufacturer_data(&bytes)
+                                if let Ok(parsed) =
+                                    FastConnectAdvert::parse_manufacturer_data(&bytes)
                                 {
                                     let _ = tx.send(AdvertEvent {
                                         ble_address,

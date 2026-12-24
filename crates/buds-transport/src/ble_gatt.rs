@@ -367,7 +367,6 @@ impl BleGattLink {
         _data: &[u8],
         _timeout: Duration,
     ) -> Result<(), TransportError> {
-        let _ = Duration::from_secs(2);
         Err(TransportError::UnsupportedPlatform)
     }
 

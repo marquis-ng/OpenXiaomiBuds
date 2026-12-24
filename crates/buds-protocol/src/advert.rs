@@ -33,7 +33,7 @@ impl FastConnectAdvert {
                 actual: section.len(),
             });
         }
-        if section[0] != 0x2D || section[1] != 0xFD || section[2] != 0x01 {
+        if section[..2] != crate::UUID_BLE_ADVERT_FD2D.to_le_bytes() || section[2] != 0x01 {
             return Err(ProtocolError::InvalidAdvertisement);
         }
 

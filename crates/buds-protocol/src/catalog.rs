@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::config_id;
@@ -295,15 +296,8 @@ impl CloudDeviceInfo {
     /// Resolves the static product image URL for `color_type` (`GET_TARGET_INFO` tag `0x0D`),
     /// falling back to `extra_info.default_color`, then the first non-empty `icon_static` entry.
     pub fn icon_url_for_color(&self, color_type: Option<u8>) -> Option<&str> {
-        if let Some(c) = color_type {
-            let target = i32::from(c);
-            if let Some(img) = self
-                .icon_static
-                .iter()
-                .find(|i| i.color == target && !i.icon_url.trim().is_empty())
-            {
-                return Some(img.icon_url.trim());
-            }
+        if let Some(url) = color_type.and_then(|c| self.icon_url_for_exact_color(c)) {
+            return Some(url);
         }
         if let Some(def) = self.extra_info.as_ref().and_then(|e| e.default_color)
             && let Some(img) = self
@@ -317,6 +311,36 @@ impl CloudDeviceInfo {
             .iter()
             .map(|i| i.icon_url.trim())
             .find(|u| !u.is_empty())
+    }
+
+    fn parse_extra_json<T: DeserializeOwned>(raw: &str) -> Option<T> {
+        // Some Xiaomi catalog entries (e.g. Buds 4 Pro) contain a full-width comma `，` in JSON.
+        let repaired = raw.replace('\u{FF0C}', ",");
+        serde_json::from_str(&repaired).ok()
+    }
+
+    fn func_extras<'a, T: DeserializeOwned + 'a>(
+        &'a self,
+        func_ids: &'a [u32],
+    ) -> impl Iterator<Item = T> + 'a {
+        self.func_list
+            .iter()
+            .filter(move |f| func_ids.contains(&f.func_id))
+            .filter_map(|f| f.extra_data.as_deref())
+            .filter_map(Self::parse_extra_json)
+    }
+
+    fn func_extras_by_priority<'a, T: DeserializeOwned + 'a>(
+        &'a self,
+        func_ids: &'a [u32],
+    ) -> impl Iterator<Item = T> + 'a {
+        func_ids.iter().flat_map(move |&fid| {
+            self.func_list
+                .iter()
+                .filter(move |f| f.func_id == fid)
+                .filter_map(|f| f.extra_data.as_deref())
+                .filter_map(Self::parse_extra_json)
+        })
     }
 
     /// Returns `true` if `func_id` is present in `func_list`.
@@ -342,25 +366,17 @@ impl CloudDeviceInfo {
     /// is attached to any `100x` noise-reduction function.
     pub fn supports_auto_noise(&self) -> bool {
         let mut saw_extra = false;
-        for f in &self.func_list {
-            if matches!(f.func_id, 1002 | 1003 | 1006 | 1007)
-                && let Some(raw) = f.extra_data.as_deref()
-                && !raw.trim().is_empty()
-            {
-                let repaired = raw.replace('\u{FF0C}', ",");
-                if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired) {
-                    saw_extra = true;
-                    let auto_truthy = parsed.auto.as_ref().is_some_and(|v| match v {
-                        serde_json::Value::Bool(b) => *b,
-                        serde_json::Value::Number(n) => n.as_u64() == Some(1),
-                        serde_json::Value::Object(m) => !m.is_empty(),
-                        serde_json::Value::Array(a) => !a.is_empty(),
-                        _ => false,
-                    });
-                    if parsed.auto_fit == Some(1) || auto_truthy {
-                        return true;
-                    }
-                }
+        for parsed in self.func_extras::<NoiseExtra>(&[1002, 1003, 1006, 1007]) {
+            saw_extra = true;
+            let auto_truthy = parsed.auto.as_ref().is_some_and(|v| match v {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_u64() == Some(1),
+                serde_json::Value::Object(m) => !m.is_empty(),
+                serde_json::Value::Array(a) => !a.is_empty(),
+                _ => false,
+            });
+            if parsed.auto_fit == Some(1) || auto_truthy {
+                return true;
             }
         }
         if saw_extra {
@@ -372,20 +388,9 @@ impl CloudDeviceInfo {
 
     /// Resolves ANC depth wire gears (`tws_gear`) from `func_id` `1002`/`1003`/`1006`/`1007`.
     pub fn anc_gears(&self) -> Option<Vec<u8>> {
-        for f in &self.func_list {
-            if matches!(f.func_id, 1002 | 1003 | 1006 | 1007)
-                && let Some(raw) = f.extra_data.as_deref()
-            {
-                let repaired = raw.replace('\u{FF0C}', ",");
-                if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired)
-                    && let Some(gears) = parsed.tws_gear
-                    && !gears.is_empty()
-                {
-                    return Some(gears);
-                }
-            }
-        }
-        None
+        self.func_extras::<NoiseExtra>(&[1002, 1003, 1006, 1007])
+            .filter_map(|p| p.tws_gear)
+            .find(|g| !g.is_empty())
     }
 
     /// Resolves ANC depth UI control from cloud `tws_gear` (`func_id` `1002`/`1003`/`1006`/`1007`).
@@ -420,43 +425,36 @@ impl CloudDeviceInfo {
         &self,
         fw_version: Option<FirmwareVersion>,
     ) -> Option<Vec<(u8, String)>> {
-        for f in &self.func_list {
-            if matches!(f.func_id, 1004 | 1005)
-                && let Some(raw) = f.extra_data.as_deref()
-            {
-                let repaired = raw.replace('\u{FF0C}', ",");
-                if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired) {
-                    if let Some(fw) = fw_version {
-                        // APK `NoiseReductionVM.getTransGears` takes the last matching entry unconditionally.
-                        let mut matched_entry: Option<Option<&[u8]>> = None;
-                        for ota in &parsed.ota_list {
-                            if let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version)
-                                && fw >= req
-                            {
-                                matched_entry = Some(ota.tws_gear.as_deref());
-                            }
-                        }
-                        if let Some(maybe_gears) = matched_entry {
-                            return maybe_gears.filter(|g| !g.is_empty()).map(|gears| {
-                                gears
-                                    .iter()
-                                    .copied()
-                                    .map(|wire| (wire, transparency_level_label(wire)))
-                                    .collect()
-                            });
-                        }
-                    }
-                    if let Some(gears) = parsed.tws_gear
-                        && !gears.is_empty()
+        for parsed in self.func_extras::<NoiseExtra>(&[1004, 1005]) {
+            if let Some(fw) = fw_version {
+                // APK `NoiseReductionVM.getTransGears` takes the last matching entry unconditionally.
+                let mut matched_entry: Option<Option<&[u8]>> = None;
+                for ota in &parsed.ota_list {
+                    if let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version)
+                        && fw >= req
                     {
-                        return Some(
-                            gears
-                                .into_iter()
-                                .map(|wire| (wire, transparency_level_label(wire)))
-                                .collect(),
-                        );
+                        matched_entry = Some(ota.tws_gear.as_deref());
                     }
                 }
+                if let Some(maybe_gears) = matched_entry {
+                    return maybe_gears.filter(|g| !g.is_empty()).map(|gears| {
+                        gears
+                            .iter()
+                            .copied()
+                            .map(|wire| (wire, transparency_level_label(wire)))
+                            .collect()
+                    });
+                }
+            }
+            if let Some(gears) = parsed.tws_gear
+                && !gears.is_empty()
+            {
+                return Some(
+                    gears
+                        .into_iter()
+                        .map(|wire| (wire, transparency_level_label(wire)))
+                        .collect(),
+                );
             }
         }
         None
@@ -492,47 +490,35 @@ impl CloudDeviceInfo {
     pub fn eq_presets(&self, fw_version: Option<FirmwareVersion>) -> Option<Vec<EqPreset>> {
         // APK `SoundEffectVM.requestSupportiveSoundEffects` checks `2006` first; if it has valid
         // extraInfo, `2016` and `ota_sound_effect` are skipped.
-        for fid in [2006u32, 2016] {
-            for raw in self
-                .func_list
-                .iter()
-                .filter(|f| f.func_id == fid)
-                .filter_map(|f| f.extra_data.as_deref())
-            {
-                let repaired = raw.replace('\u{FF0C}', ",");
-                let Ok(parsed) = serde_json::from_str::<SoundEffectExtra>(&repaired) else {
-                    continue;
-                };
-
-                let mut selected_presets: Option<Vec<EqPreset>> = None;
-                if let Some(fw) = fw_version {
-                    // APK picks the last matching `ota_sound_effect` entry in array order (`fw >= req`).
-                    for ota in &parsed.ota_sound_effect {
-                        let presets: Vec<EqPreset> = ota
-                            .effects
-                            .iter()
-                            .copied()
-                            .filter_map(EqPreset::from_u8)
-                            .collect();
-                        if presets.is_empty() {
-                            continue;
-                        }
-                        let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version) else {
-                            continue;
-                        };
-                        if fw >= req {
-                            selected_presets = Some(presets);
-                        }
+        for parsed in self.func_extras_by_priority::<SoundEffectExtra>(&[2006, 2016]) {
+            let mut selected_presets: Option<Vec<EqPreset>> = None;
+            if let Some(fw) = fw_version {
+                // APK picks the last matching `ota_sound_effect` entry in array order (`fw >= req`).
+                for ota in &parsed.ota_sound_effect {
+                    let presets: Vec<EqPreset> = ota
+                        .effects
+                        .iter()
+                        .copied()
+                        .filter_map(EqPreset::from_u8)
+                        .collect();
+                    if presets.is_empty() {
+                        continue;
+                    }
+                    let Some(req) = FirmwareVersion::parse_dotted(&ota.fw_version) else {
+                        continue;
+                    };
+                    if fw >= req {
+                        selected_presets = Some(presets);
                     }
                 }
+            }
 
-                if selected_presets.is_none() {
-                    selected_presets = Self::base_sound_effect_presets(&parsed, fw_version);
-                }
+            if selected_presets.is_none() {
+                selected_presets = Self::base_sound_effect_presets(&parsed, fw_version);
+            }
 
-                if let Some(presets) = selected_presets {
-                    return Some(presets);
-                }
+            if let Some(presets) = selected_presets {
+                return Some(presets);
             }
         }
         None
@@ -540,29 +526,15 @@ impl CloudDeviceInfo {
 
     /// Resolves supported Scene Rendering modes from `func_id` `2009` `sound_render.scenes`.
     pub fn supported_scenes(&self) -> Option<Vec<SoundScene>> {
-        for raw in self
-            .func_list
-            .iter()
-            .filter(|f| f.func_id == 2009)
-            .filter_map(|f| f.extra_data.as_deref())
-        {
-            let repaired = raw.replace('\u{FF0C}', ",");
-            let Ok(parsed) = serde_json::from_str::<SoundRenderExtra>(&repaired) else {
-                continue;
-            };
-            let Some(render) = parsed.sound_render else {
-                continue;
-            };
-            let scenes: Vec<SoundScene> = render
-                .scenes
-                .into_iter()
-                .filter_map(SoundScene::from_u8)
-                .collect();
-            if !scenes.is_empty() {
-                return Some(scenes);
-            }
-        }
-        None
+        self.func_extras::<SoundRenderExtra>(&[2009])
+            .filter_map(|p| p.sound_render)
+            .map(|r| {
+                r.scenes
+                    .into_iter()
+                    .filter_map(SoundScene::from_u8)
+                    .collect::<Vec<_>>()
+            })
+            .find(|scenes| !scenes.is_empty())
     }
 
     /// Cloud `func_id` gate for head tracking (`2004`). Returns `None` when `func_list` is empty.
@@ -658,39 +630,28 @@ impl CloudDeviceInfo {
     }
 
     fn ota_enables_personalized_eq(&self) -> bool {
-        for fid in [2006u32, 2016] {
-            for raw in self
-                .func_list
-                .iter()
-                .filter(|f| f.func_id == fid)
-                .filter_map(|f| f.extra_data.as_deref())
-            {
-                let repaired = raw.replace('\u{FF0C}', ",");
-                let Ok(parsed) = serde_json::from_str::<SoundEffectExtra>(&repaired) else {
-                    continue;
-                };
-                let mut has_any_valid_ota = false;
-                for ota in &parsed.ota_sound_effect {
-                    if FirmwareVersion::parse_dotted(&ota.fw_version).is_some() {
-                        let presets: Vec<EqPreset> = ota
-                            .effects
-                            .iter()
-                            .copied()
-                            .filter_map(EqPreset::from_u8)
-                            .collect();
-                        if !presets.is_empty() {
-                            has_any_valid_ota = true;
-                            if presets.contains(&EqPreset::Personalized) {
-                                return true;
-                            }
+        for parsed in self.func_extras_by_priority::<SoundEffectExtra>(&[2006, 2016]) {
+            let mut has_any_valid_ota = false;
+            for ota in &parsed.ota_sound_effect {
+                if FirmwareVersion::parse_dotted(&ota.fw_version).is_some() {
+                    let presets: Vec<EqPreset> = ota
+                        .effects
+                        .iter()
+                        .copied()
+                        .filter_map(EqPreset::from_u8)
+                        .collect();
+                    if !presets.is_empty() {
+                        has_any_valid_ota = true;
+                        if presets.contains(&EqPreset::Personalized) {
+                            return true;
                         }
                     }
                 }
-                // Match `eq_presets()` precedence: once a usable 2006/2016 entry is found,
-                // do not fall through to a lower-precedence 2016 entry.
-                if has_any_valid_ota || Self::base_sound_effect_presets(&parsed, None).is_some() {
-                    return false;
-                }
+            }
+            // Match `eq_presets()` precedence: once a usable 2006/2016 entry is found,
+            // do not fall through to a lower-precedence 2016 entry.
+            if has_any_valid_ota || Self::base_sound_effect_presets(&parsed, None).is_some() {
+                return false;
             }
         }
         false
@@ -699,32 +660,20 @@ impl CloudDeviceInfo {
     /// Returns supported spatial audio modes from `func_id 2020` `extra_data.mode`.
     /// Matches APK `SpatialAudioVM.isShowAudioMode()`.
     pub fn spatial_audio_modes(&self) -> Vec<SpatialAudioMode> {
-        for raw in self
-            .func_list
-            .iter()
-            .filter(|f| f.func_id == 2020)
-            .filter_map(|f| f.extra_data.as_deref())
-        {
-            let repaired = raw.replace('\u{FF0C}', ",");
-            if let Ok(parsed) = serde_json::from_str::<AudioModeExtra>(&repaired)
-                && !parsed.mode.is_empty()
-            {
-                let modes: Vec<SpatialAudioMode> = parsed
-                    .mode
+        // APK `SpatialAudioVM.isShowAudioMode`: missing/invalid `extra_data` returns empty (`false`).
+        self.func_extras::<AudioModeExtra>(&[2020])
+            .map(|p| {
+                p.mode
                     .into_iter()
                     .filter_map(|m| match m {
                         0 => Some(SpatialAudioMode::Xiaomi),
                         1 => Some(SpatialAudioMode::Dolby),
                         _ => None,
                     })
-                    .collect();
-                if !modes.is_empty() {
-                    return modes;
-                }
-            }
-        }
-        // APK `SpatialAudioVM.isShowAudioMode`: missing/invalid `extra_data` returns empty (`false`).
-        Vec::new()
+                    .collect::<Vec<_>>()
+            })
+            .find(|modes| !modes.is_empty())
+            .unwrap_or_default()
     }
 
     /// Matches APK `FunctionVersionUtilKt.isShowByVersion(2021)` (`fwVer` in `extra_data`).
@@ -740,8 +689,7 @@ impl CloudDeviceInfo {
             else {
                 return true;
             };
-            let repaired = raw.replace('\u{FF0C}', ",");
-            let Ok(parsed) = serde_json::from_str::<FwVerExtra>(&repaired) else {
+            let Some(parsed) = Self::parse_extra_json::<FwVerExtra>(raw) else {
                 continue;
             };
             match parsed.fw_ver.as_deref().map(str::trim) {
@@ -759,18 +707,9 @@ impl CloudDeviceInfo {
 
     /// Matches APK `GestureControlLongPressViewModel.hasShowNoiseSelectUi` (`4003` `noise_ctrl.len() > 2`).
     fn supports_gesture_noise_cycle(&self) -> bool {
-        for raw in self
-            .func_list
-            .iter()
-            .filter(|f| f.func_id == 4003)
-            .filter_map(|f| f.extra_data.as_deref())
-        {
-            let repaired = raw.replace('\u{FF0C}', ",");
-            if let Ok(parsed) = serde_json::from_str::<GestureActionExtra>(&repaired) {
-                return parsed.noise_ctrl.len() > 2;
-            }
-        }
-        false
+        self.func_extras::<GestureActionExtra>(&[4003])
+            .next()
+            .is_some_and(|p| p.noise_ctrl.len() > 2)
     }
 
     /// Matches APK `DeviceVidPidTypeUtilsKt.isL71` (Xiaomi Buds 4 Pro: `0x2717` / `0x5035|0x503B`).
@@ -790,20 +729,8 @@ impl CloudDeviceInfo {
         {
             return true;
         }
-        for raw in self
-            .func_list
-            .iter()
-            .filter(|f| f.func_id == 2002)
-            .filter_map(|f| f.extra_data.as_deref())
-        {
-            let repaired = raw.replace('\u{FF0C}', ",");
-            if let Ok(parsed) = serde_json::from_str::<SpatialAudioExtra>(&repaired)
-                && parsed.is_not_support_aptx_adaptive_96k == Some(true)
-            {
-                return true;
-            }
-        }
-        false
+        self.func_extras::<SpatialAudioExtra>(&[2002])
+            .any(|p| p.is_not_support_aptx_adaptive_96k == Some(true))
     }
 
     /// Matches APK `NoiseReductionVM.noWearSettingNoise` / `oneEarSettingNoise`.
@@ -813,21 +740,9 @@ impl CloudDeviceInfo {
     ) -> NoiseWearRequirement {
         let vid = self.vid_u16();
         let pid = self.pid_u16();
-        let mut anc_wear_type: Option<u8> = None;
-        for raw in self
-            .func_list
-            .iter()
-            .filter(|f| matches!(f.func_id, 1001..=1005))
-            .filter_map(|f| f.extra_data.as_deref())
-        {
-            let repaired = raw.replace('\u{FF0C}', ",");
-            if let Ok(parsed) = serde_json::from_str::<NoiseExtra>(&repaired)
-                && let Some(wt) = parsed.anc_wear_type
-            {
-                anc_wear_type = Some(wt);
-                break;
-            }
-        }
+        let anc_wear_type = self
+            .func_extras::<NoiseExtra>(&[1001, 1002, 1003, 1004, 1005])
+            .find_map(|p| p.anc_wear_type);
         // noWearSettingNoise: N76 (506C/506D), N76G (506F), K73 (5025/502D), K75 (5026/502B), or ancWearType == 1
         if anc_wear_type == Some(1)
             || (vid == Some(0x2717)
@@ -878,23 +793,9 @@ impl CloudDeviceInfo {
             GestureType::LongPress => &[4003, 4014],
             GestureType::Swipe => &[4011],
         };
-        for &fid in func_ids {
-            for raw in self
-                .func_list
-                .iter()
-                .filter(|f| f.func_id == fid)
-                .filter_map(|f| f.extra_data.as_deref())
-            {
-                // Some Xiaomi catalog entries (e.g. Buds 4 Pro) contain a full-width comma `，` in JSON.
-                let repaired = raw.replace('\u{FF0C}', ",");
-                if let Ok(parsed) = serde_json::from_str::<GestureActionExtra>(&repaired)
-                    && !parsed.click_action.is_empty()
-                {
-                    return Some(parsed.click_action);
-                }
-            }
-        }
-        None
+        self.func_extras_by_priority::<GestureActionExtra>(func_ids)
+            .map(|p| p.click_action)
+            .find(|actions| !actions.is_empty())
     }
 }
 
@@ -1335,6 +1236,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn catalog_apk_schema_and_gating_parity() {
         // anc_wear_type + ota_tws_gear / gears + 2006-over-2016 + 2020 + 2021 + 2007 + 4003
         let json = r#"{

@@ -228,7 +228,7 @@ impl FrameDecoder {
     }
 
     /// Appends incoming transport bytes and extracts all complete frames.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<RcspFrame>, ProtocolError> {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<RcspFrame> {
         const MAX_SLICE: usize = 8 + MAX_PAYLOAD_LEN;
         let mut frames = Vec::new();
         if chunk.is_empty() {
@@ -238,7 +238,7 @@ impl FrameDecoder {
                 self.push_slice(part, &mut frames);
             }
         }
-        Ok(frames)
+        frames
     }
 
     fn push_slice(&mut self, chunk: &[u8], frames: &mut Vec<RcspFrame>) {
@@ -362,7 +362,7 @@ mod tests {
         let mut dec = FrameDecoder::new();
         let mut out = Vec::new();
         for chunk in combined.chunks(5) {
-            out.extend(dec.push(chunk).unwrap());
+            out.extend(dec.push(chunk));
         }
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].opcode, opcode::REPORT_DEVICE_STATUS);
@@ -378,19 +378,18 @@ mod tests {
         let good = from_hex("FEDCBA C0 02 0005 01 FFFFFFFF EF");
         let mut combined = bad;
         combined.extend_from_slice(&good);
-        let frames = dec.push(&combined).expect("decoder should resync in-place");
+        let frames = dec.push(&combined);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].opcode, 0x02);
 
         // Split magic across chunks after leading junk
         let mut dec2 = FrameDecoder::new();
         assert_eq!(
-            dec2.push(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0xFE, 0xDC])
-                .unwrap(),
+            dec2.push(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0xFE, 0xDC]),
             Vec::new()
         );
         let tail = from_hex("BA C0 02 0005 01 FFFFFFFF EF");
-        let frames2 = dec2.push(&tail).expect("decoder should retain split magic");
+        let frames2 = dec2.push(&tail);
         assert_eq!(frames2.len(), 1);
         assert_eq!(frames2[0].opcode, 0x02);
     }
@@ -399,18 +398,18 @@ mod tests {
     fn stalled_decoder_preserves_delayed_valid_chunk_and_resyncs_on_new_magic() {
         let valid = RcspFrame::command(0x03, 0x01, &[0x01, 0x02], true).encode();
         let mut dec = FrameDecoder::new();
-        assert_eq!(dec.push(&valid[..5]).unwrap(), Vec::new());
+        assert_eq!(dec.push(&valid[..5]), Vec::new());
         // Simulate a 6-second stall before the tail arrives: no newer magic -> still decodes!
         dec.pending_since = Some(Instant::now().checked_sub(Duration::from_secs(6)).unwrap());
-        let frames = dec.push(&valid[5..]).unwrap();
+        let frames = dec.push(&valid[5..]);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].opcode, 0x03);
 
         // Now simulate a truncated frame followed by a fresh valid frame after a 6-second stall.
         let mut dec2 = FrameDecoder::new();
-        assert_eq!(dec2.push(&valid[..5]).unwrap(), Vec::new());
+        assert_eq!(dec2.push(&valid[..5]), Vec::new());
         dec2.pending_since = Some(Instant::now().checked_sub(Duration::from_secs(6)).unwrap());
-        let frames2 = dec2.push(&valid).unwrap();
+        let frames2 = dec2.push(&valid);
         assert_eq!(frames2.len(), 1);
         assert_eq!(frames2[0].opcode, 0x03);
     }
@@ -424,10 +423,7 @@ mod tests {
         ));
 
         let mut dec = FrameDecoder::new();
-        assert_eq!(
-            dec.push(&[0xFE, 0xDC, 0xBA, 0x00]).unwrap(),
-            [] as [RcspFrame; 0]
-        );
+        assert_eq!(dec.push(&[0xFE, 0xDC, 0xBA, 0x00]), [] as [RcspFrame; 0]);
         assert!(dec.pending_since.is_some());
     }
 }

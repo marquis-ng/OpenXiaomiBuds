@@ -348,7 +348,8 @@ impl SppAuthMachine {
     }
 
     /// Returns `true` if the device already acknowledged our `0x51` pass command (`status = 0x00`).
-    pub fn saw_host_result_ack(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn saw_host_result_ack(&self) -> bool {
         self.saw_result_ack
     }
 
