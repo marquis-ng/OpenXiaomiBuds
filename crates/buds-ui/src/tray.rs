@@ -225,6 +225,16 @@ impl TrayController {
         self.post_worker_message(WM_SYNC_HOTKEY);
     }
 
+    /// Returns a thread-safe callback that brings the main window to the foreground.
+    pub fn show_window_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move || {
+            if !shared.force_exit.load(Ordering::Acquire) {
+                show_main_window(&shared);
+            }
+        })
+    }
+
     fn post_worker_message(&self, msg: u32) {
         let raw = self.tray_hwnd.load(Ordering::SeqCst);
         if raw != 0 {

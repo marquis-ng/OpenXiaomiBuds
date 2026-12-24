@@ -614,11 +614,13 @@ impl BudsDashboard {
                 .device_visual_cache
                 .get(device_key)
                 .and_then(|c| c.image_url.clone());
+            let on_activate = self.tray.as_ref().map(TrayController::show_window_callback);
             self.low_battery_tracker.evaluate(
                 device_key,
                 device_name,
                 battery,
                 window_icon_path(),
+                on_activate,
                 || {
                     image_url
                         .as_deref()

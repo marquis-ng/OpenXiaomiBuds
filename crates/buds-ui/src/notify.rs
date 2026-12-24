@@ -5,13 +5,14 @@
 //! via per-device toast `Tag`) while holding zero persistent `MiWear` sessions in the background.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use buds_protocol::models::{BatteryCell, BatterySnapshot};
 use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-use windows_core::HSTRING;
+use windows_core::{HSTRING, IInspectable};
 
 /// Shared low-battery warning threshold (percent), matching the red battery bar in `views/hero.rs`.
 pub const LOW_BATTERY_PERCENT: u8 = 20;
@@ -77,6 +78,9 @@ struct DeviceAlertState {
 #[derive(Debug, Default)]
 pub struct LowBatteryTracker {
     devices: HashMap<String, DeviceAlertState>,
+    /// Keeps the latest live `ToastNotification` per device alive so its `WinRT` `Activated`
+    /// callback remains wired while the notification is visible or in Notification Center.
+    active_toasts: HashMap<String, ToastNotification>,
 }
 
 impl LowBatteryTracker {
@@ -106,6 +110,7 @@ impl LowBatteryTracker {
         device_name: &str,
         battery: BatterySnapshot,
         icon_path: Option<&str>,
+        on_activate: Option<Arc<dyn Fn() + Send + Sync>>,
         resolve_device_image: F,
     ) where
         F: FnOnce() -> Option<std::path::PathBuf>,
@@ -158,11 +163,13 @@ impl LowBatteryTracker {
             icon_path,
             device_image_path,
             Some((LOW_BATTERY_TOAST_GROUP, &tag)),
+            on_activate,
         ) {
-            Ok(()) => {
+            Ok(toast) => {
                 next.last_notified_at = Some(Instant::now());
                 next.last_error_at = None;
                 *entry = next;
+                self.active_toasts.insert(device_key.to_string(), toast);
             }
             Err(err) => {
                 tracing::debug!(%err, "low-battery toast notification failed");
@@ -183,6 +190,7 @@ impl LowBatteryTracker {
 
     pub fn clear(&mut self) {
         self.devices.clear();
+        self.active_toasts.clear();
     }
 }
 
@@ -343,7 +351,8 @@ fn show_toast(
     icon_path: Option<&str>,
     logo_override_path: Option<&str>,
     group_and_tag: Option<(&str, &str)>,
-) -> windows_core::Result<()> {
+    on_activate: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> windows_core::Result<ToastNotification> {
     ensure_aumid_registered(icon_path);
     let logo_xml = logo_override_path.map_or_else(String::new, |path| {
         format!(
@@ -363,9 +372,18 @@ fn show_toast(
         let _ = toast.SetGroup(&HSTRING::from(group));
         let _ = toast.SetTag(&HSTRING::from(tag));
     }
+    if let Some(callback) = on_activate {
+        let handler =
+            TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, _args| {
+                callback();
+                Ok(())
+            });
+        let _ = toast.Activated(&handler);
+    }
     let notifier =
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
-    notifier.Show(&toast)
+    notifier.Show(&toast)?;
+    Ok(toast)
 }
 
 #[cfg(test)]
@@ -526,7 +544,7 @@ mod tests {
                 charging: Some(false),
             },
         };
-        tracker.evaluate("dev-1", "Buds", healthy, None, || {
+        tracker.evaluate("dev-1", "Buds", healthy, None, None, || {
             resolved = true;
             None
         });
