@@ -452,15 +452,16 @@ mod win_impl {
         }
     }
 
-    fn format_short_guid(g: GUID) -> String {
-        if g.data2 == 0x0000
-            && g.data3 == 0x1000
-            && g.data4 == [0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB]
-        {
-            format!("0x{:04X}", g.data1)
-        } else {
-            format!("{g:?}")
+    const BLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn step_timeout(deadline: Instant) -> Result<Duration, TransportError> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout(
+                u64::try_from(BLE_CONNECT_TIMEOUT.as_millis()).unwrap_or(15_000),
+            ));
         }
+        Ok(rem.min(BLE_OP_TIMEOUT))
     }
 
     impl WinBleGatt {
@@ -469,11 +470,12 @@ mod win_impl {
             incoming_tx: mpsc::UnboundedSender<Vec<u8>>,
         ) -> Result<(Self, u16), TransportError> {
             let _ = windows_core::init_mta();
+            let deadline = Instant::now() + BLE_CONNECT_TIMEOUT;
             let id = HSTRING::from(device_id);
             let op = BluetoothLEDevice::FromIdAsync(&id)
                 .map_err(|e| TransportError::Platform(e.to_string()))?;
-            let device = await_op_with_timeout(&op, BLE_OP_TIMEOUT)?;
-            Self::connect_device(device, incoming_tx)
+            let device = await_op_with_timeout(&op, step_timeout(deadline)?)?;
+            Self::connect_device(device, incoming_tx, deadline)
         }
 
         pub fn connect_by_address(
@@ -481,16 +483,18 @@ mod win_impl {
             incoming_tx: mpsc::UnboundedSender<Vec<u8>>,
         ) -> Result<(Self, u16), TransportError> {
             let _ = windows_core::init_mta();
+            let deadline = Instant::now() + BLE_CONNECT_TIMEOUT;
             let op = BluetoothLEDevice::FromBluetoothAddressAsync(ble_address)
                 .map_err(|e| TransportError::Platform(e.to_string()))?;
-            let device = await_op_with_timeout(&op, BLE_OP_TIMEOUT)?;
-            Self::connect_device(device, incoming_tx)
+            let device = await_op_with_timeout(&op, step_timeout(deadline)?)?;
+            Self::connect_device(device, incoming_tx, deadline)
         }
 
         #[allow(clippy::too_many_lines)]
         fn connect_device(
             device: BluetoothLEDevice,
             incoming_tx: mpsc::UnboundedSender<Vec<u8>>,
+            deadline: Instant,
         ) -> Result<(Self, u16), TransportError> {
             let tx_slot = Arc::new(Mutex::new(Some(incoming_tx)));
 
@@ -498,7 +502,11 @@ mod win_impl {
                 .BluetoothDeviceId()
                 .ok()
                 .and_then(|dev_id| GattSession::FromDeviceIdAsync(&dev_id).ok())
-                .and_then(|op| await_op_with_timeout(&op, BLE_OP_TIMEOUT).ok());
+                .and_then(|op| {
+                    step_timeout(deadline)
+                        .ok()
+                        .and_then(|t| await_op_with_timeout(&op, t).ok())
+                });
 
             let initial_max_pdu = session
                 .as_ref()
@@ -521,6 +529,28 @@ mod win_impl {
                 s.MaxPduSizeChanged(&handler).ok()
             });
 
+            let cleanup_base = |sess_tok: Option<i64>, conn_tok: Option<i64>| {
+                if let Some(ref s) = session {
+                    if let Some(tok) = pdu_token {
+                        let _ = s.RemoveMaxPduSizeChanged(tok);
+                    }
+                    if let Some(tok) = sess_tok {
+                        let _ = s.RemoveSessionStatusChanged(tok);
+                    }
+                    let _ = s.Close();
+                }
+                if let Some(tok) = conn_tok {
+                    let _ = device.RemoveConnectionStatusChanged(tok);
+                }
+                let _ = device.Close();
+            };
+
+            let target_guid = GUID::from_u128(UUID_GATT_SERVICE);
+            let service = discover_control_service(&device, target_guid, deadline)
+                .inspect_err(|_| cleanup_base(None, None))?;
+
+            // Register disconnect/close handlers only after `discover_control_service` brings the
+            // BLE link up, so stale pre-connect disconnect notifications cannot clear `tx_slot`.
             let sess_status_token = session.as_ref().and_then(|s| {
                 let tx_ref = Arc::clone(&tx_slot);
                 let handler =
@@ -556,41 +586,37 @@ mod win_impl {
                 device.ConnectionStatusChanged(&handler).ok()
             };
 
-            let cleanup_dev_and_session = || {
-                if let Some(ref s) = session {
-                    if let Some(tok) = pdu_token {
-                        let _ = s.RemoveMaxPduSizeChanged(tok);
-                    }
-                    if let Some(tok) = sess_status_token {
-                        let _ = s.RemoveSessionStatusChanged(tok);
-                    }
-                    let _ = s.Close();
-                }
-                if let Some(tok) = conn_token {
-                    let _ = device.RemoveConnectionStatusChanged(tok);
-                }
-                let _ = device.Close();
-            };
+            let cleanup_dev_and_session = || cleanup_base(sess_status_token, conn_token);
 
-            let target_guid = GUID::from_u128(UUID_GATT_SERVICE);
-            let service = discover_control_service(&device, target_guid)
-                .inspect_err(|_| cleanup_dev_and_session())?;
+            if device.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Disconnected) {
+                let _ = service.Close();
+                cleanup_dev_and_session();
+                return Err(TransportError::Closed);
+            }
 
             // APK `Lua/c$a.onServicesDiscovered` prefers the alternate (`AF07`/`AF08`) Anbei pair
             // when both characteristic pairs are exposed on `0xAF00`, falling back to `AF05`/`AF06`.
-            let (write_char, notify_char) =
-                find_pair(&service, UUID_GATT_WRITE_ALT, UUID_GATT_NOTIFY_ALT)
-                    .or_else(|err| match err {
-                        TransportError::ControlServiceNotFound(_)
-                        | TransportError::GattStatus(_) => {
-                            find_pair(&service, UUID_GATT_WRITE_PRIMARY, UUID_GATT_NOTIFY_PRIMARY)
-                        }
-                        other => Err(other),
-                    })
-                    .inspect_err(|_| {
-                        let _ = service.Close();
-                        cleanup_dev_and_session();
-                    })?;
+            let (write_char, notify_char) = find_pair(
+                &service,
+                UUID_GATT_WRITE_ALT,
+                UUID_GATT_NOTIFY_ALT,
+                deadline,
+            )
+            .or_else(|err| match err {
+                TransportError::ControlServiceNotFound(_) | TransportError::GattStatus(_) => {
+                    find_pair(
+                        &service,
+                        UUID_GATT_WRITE_PRIMARY,
+                        UUID_GATT_NOTIFY_PRIMARY,
+                        deadline,
+                    )
+                }
+                other => Err(other),
+            })
+            .inspect_err(|_| {
+                let _ = service.Close();
+                cleanup_dev_and_session();
+            })?;
 
             let handler = {
                 let tx_ref = Arc::clone(&tx_slot);
@@ -622,12 +648,14 @@ mod win_impl {
                 })
                 .map_err(|e| TransportError::Platform(e.to_string()))?;
 
-            let cccd_res = notify_char
-                .WriteClientCharacteristicConfigurationDescriptorAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue::Notify,
-                )
-                .map_err(|e| TransportError::Platform(e.to_string()))
-                .and_then(|op| await_op_with_timeout(&op, BLE_OP_TIMEOUT));
+            let cccd_res = step_timeout(deadline).and_then(|t| {
+                notify_char
+                    .WriteClientCharacteristicConfigurationDescriptorAsync(
+                        GattClientCharacteristicConfigurationDescriptorValue::Notify,
+                    )
+                    .map_err(|e| TransportError::Platform(e.to_string()))
+                    .and_then(|op| await_op_with_timeout(&op, t))
+            });
             let cccd_status = match cccd_res {
                 Ok(status) => status,
                 Err(err) => {
@@ -646,6 +674,11 @@ mod win_impl {
             }
 
             if !tx_slot.lock().is_ok_and(|g| g.is_some()) {
+                if let Ok(op) = notify_char.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    GattClientCharacteristicConfigurationDescriptorValue::None,
+                ) {
+                    let _ = await_op_with_timeout(&op, CCCD_CLOSE_TIMEOUT);
+                }
                 let _ = notify_char.RemoveValueChanged(notify_token);
                 let _ = service.Close();
                 cleanup_dev_and_session();
@@ -694,34 +727,52 @@ mod win_impl {
             let chunk_limit = usize::from(self.max_pdu.load(Ordering::Relaxed))
                 .saturating_sub(3)
                 .max(20);
-            let mut chunks = data.chunks(chunk_limit).peekable();
-            while let Some(chunk) = chunks.next() {
+            let mut chunks = data.chunks(chunk_limit).enumerate().peekable();
+            let poison_on_partial = |chunk_idx: usize| {
+                if chunk_idx > 0
+                    && let Ok(mut guard) = self.incoming_tx.lock()
+                {
+                    let _ = guard.take();
+                }
+            };
+            while let Some((chunk_idx, chunk)) = chunks.next() {
                 if self.is_closed() {
                     return Err(TransportError::Closed);
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    poison_on_partial(chunk_idx);
                     return Err(TransportError::Timeout(
                         u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     ));
                 }
-                let writer =
-                    DataWriter::new().map_err(|e| TransportError::Platform(e.to_string()))?;
-                writer
-                    .WriteBytes(chunk)
-                    .map_err(|e| TransportError::Platform(e.to_string()))?;
-                let buffer = writer
-                    .DetachBuffer()
-                    .map_err(|e| TransportError::Platform(e.to_string()))?;
+                let writer = DataWriter::new().map_err(|e| {
+                    poison_on_partial(chunk_idx);
+                    TransportError::Platform(e.to_string())
+                })?;
+                writer.WriteBytes(chunk).map_err(|e| {
+                    poison_on_partial(chunk_idx);
+                    TransportError::Platform(e.to_string())
+                })?;
+                let buffer = writer.DetachBuffer().map_err(|e| {
+                    poison_on_partial(chunk_idx);
+                    TransportError::Platform(e.to_string())
+                })?;
                 let op = self
                     .write_char
                     .WriteValueWithResultAndOptionAsync(&buffer, self.write_option)
-                    .map_err(|e| TransportError::Platform(e.to_string()))?;
-                let result = await_op_with_timeout(&op, remaining)?;
-                let status = result
-                    .Status()
-                    .map_err(|e| TransportError::Platform(e.to_string()))?;
+                    .map_err(|e| {
+                        poison_on_partial(chunk_idx);
+                        TransportError::Platform(e.to_string())
+                    })?;
+                let result = await_op_with_timeout(&op, remaining)
+                    .inspect_err(|_| poison_on_partial(chunk_idx))?;
+                let status = result.Status().map_err(|e| {
+                    poison_on_partial(chunk_idx);
+                    TransportError::Platform(e.to_string())
+                })?;
                 if status != GattCommunicationStatus::Success {
+                    poison_on_partial(chunk_idx);
                     return Err(TransportError::GattStatus(status_name(status)));
                 }
                 // APK `Lua/c.a` sleeps 7 ms between consecutive GATT write chunks; required on
@@ -799,11 +850,12 @@ mod win_impl {
     fn discover_control_service(
         device: &BluetoothLEDevice,
         target_guid: GUID,
+        deadline: Instant,
     ) -> Result<GattDeviceService, TransportError> {
         let svc_op = device
             .GetGattServicesForUuidWithCacheModeAsync(target_guid, BluetoothCacheMode::Uncached)
             .map_err(|e| TransportError::Platform(e.to_string()))?;
-        let svc_res = await_op_with_timeout(&svc_op, BLE_OP_TIMEOUT)?;
+        let svc_res = await_op_with_timeout(&svc_op, step_timeout(deadline)?)?;
 
         let status = svc_res
             .Status()
@@ -829,7 +881,7 @@ mod win_impl {
         let all_op = device
             .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
             .map_err(|e| TransportError::Platform(e.to_string()))?;
-        let all_res = await_op_with_timeout(&all_op, BLE_OP_TIMEOUT)?;
+        let all_res = await_op_with_timeout(&all_op, step_timeout(deadline)?)?;
         let all_status = all_res
             .Status()
             .map_err(|e| TransportError::Platform(e.to_string()))?;
@@ -850,7 +902,7 @@ mod win_impl {
                     matched = Some(svc);
                     continue;
                 }
-                seen.push(format_short_guid(uuid));
+                seen.push(crate::format_guid(uuid));
             }
             let _ = svc.Close();
         }
@@ -870,6 +922,7 @@ mod win_impl {
         service: &GattDeviceService,
         write_uuid: u128,
         notify_uuid: u128,
+        deadline: Instant,
     ) -> Result<(GattCharacteristic, GattCharacteristic), TransportError> {
         let w_op = service
             .GetCharacteristicsForUuidWithCacheModeAsync(
@@ -877,7 +930,7 @@ mod win_impl {
                 BluetoothCacheMode::Uncached,
             )
             .map_err(|e| TransportError::Platform(e.to_string()))?;
-        let w_res = await_op_with_timeout(&w_op, BLE_OP_TIMEOUT)?;
+        let w_res = await_op_with_timeout(&w_op, step_timeout(deadline)?)?;
         let w_status = w_res
             .Status()
             .map_err(|e| TransportError::Platform(e.to_string()))?;
@@ -891,7 +944,7 @@ mod win_impl {
                 BluetoothCacheMode::Uncached,
             )
             .map_err(|e| TransportError::Platform(e.to_string()))?;
-        let n_res = await_op_with_timeout(&n_op, BLE_OP_TIMEOUT)?;
+        let n_res = await_op_with_timeout(&n_op, step_timeout(deadline)?)?;
         let n_status = n_res
             .Status()
             .map_err(|e| TransportError::Platform(e.to_string()))?;

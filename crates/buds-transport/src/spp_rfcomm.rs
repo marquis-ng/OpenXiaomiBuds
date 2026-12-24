@@ -131,17 +131,6 @@ mod win_impl {
         closed: bool,
     }
 
-    fn format_guid(g: GUID) -> String {
-        if g.data2 == 0x0000
-            && g.data3 == 0x1000
-            && g.data4 == [0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB]
-        {
-            format!("0x{:04X}", g.data1)
-        } else {
-            format!("{g:?}")
-        }
-    }
-
     impl WinSppLink {
         #[allow(clippy::too_many_lines)]
         pub fn connect(
@@ -192,14 +181,17 @@ mod win_impl {
             let mut candidates: Vec<(u128, RfcommDeviceService)> = Vec::new();
             for &candidate in &UUID_SPP_FALLBACK_ORDER {
                 let target_guid = GUID::from_u128(candidate);
-                if let Some(pos) = discovered.iter().position(|(g, _)| *g == target_guid) {
+                while let Some(pos) = discovered.iter().position(|(g, _)| *g == target_guid) {
                     let (_, svc) = discovered.remove(pos);
                     candidates.push((candidate, svc));
                 }
             }
 
             // Close all non-matching RFCOMM service handles immediately.
-            let seen_names: Vec<String> = discovered.iter().map(|(g, _)| format_guid(*g)).collect();
+            let seen_names: Vec<String> = discovered
+                .iter()
+                .map(|(g, _)| crate::format_guid(*g))
+                .collect();
             for (_, svc) in discovered {
                 let _ = svc.Close();
             }
@@ -268,7 +260,7 @@ mod win_impl {
                         let _ = svc.Close();
                         last_err = Some(format!(
                             "RFCOMM connect to {} failed: {err}",
-                            format_guid(GUID::from_u128(uuid_cand))
+                            crate::format_guid(GUID::from_u128(uuid_cand))
                         ));
                     }
                 }
@@ -456,13 +448,22 @@ mod win_impl {
                     return Err(TransportError::Platform(e.to_string()));
                 }
             };
-            if let Err(err) = await_op_with_timeout(&async_op, timeout) {
-                // On timeout/cancel, DataWriter may still retain unstored bytes; poison the link
-                // so subsequent writes cannot prepend stale bytes onto a new RCSP frame.
-                self.poisoned.store(true, Ordering::SeqCst);
-                return Err(err);
+            match await_op_with_timeout(&async_op, timeout) {
+                Ok(stored) if stored as usize == data.len() => Ok(()),
+                Ok(stored) => {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                    Err(TransportError::Platform(format!(
+                        "short RFCOMM write: stored {stored} of {} bytes",
+                        data.len()
+                    )))
+                }
+                Err(err) => {
+                    // On timeout/cancel, DataWriter may still retain unstored bytes; poison the link
+                    // so subsequent writes cannot prepend stale bytes onto a new RCSP frame.
+                    self.poisoned.store(true, Ordering::SeqCst);
+                    Err(err)
+                }
             }
-            Ok(())
         }
 
         fn close_inner(&mut self) {

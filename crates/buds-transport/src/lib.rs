@@ -258,6 +258,51 @@ pub fn parse_mac_from_device_id(device_id: &str) -> Option<u64> {
     u64::from_str_radix(&hex, 16).ok()
 }
 
+/// Formats a Bluetooth `WinRT` `GUID`, collapsing standard 16-bit Bluetooth Base UUIDs to `0xXXXX`.
+#[cfg(windows)]
+pub(crate) fn format_guid(g: windows_core::GUID) -> String {
+    if g.data2 == 0x0000
+        && g.data3 == 0x1000
+        && g.data4 == [0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB]
+    {
+        format!("0x{:04X}", g.data1)
+    } else {
+        format!("{g:?}")
+    }
+}
+
+/// Waits up to `timeout` for `exited` to become `true` before joining `handle`, avoiding
+/// unbounded hangs during shutdown if a `WinRT` `Stop()` call stalls on a Bluetooth driver.
+#[cfg(windows)]
+pub(crate) fn join_with_timeout(
+    handle: std::thread::JoinHandle<()>,
+    exited: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    timeout: std::time::Duration,
+) {
+    let (lock, cvar) = exited;
+    let is_exited = if let Ok(mut guard) = lock.lock() {
+        let deadline = std::time::Instant::now() + timeout;
+        while !*guard {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match cvar.wait_timeout(guard, rem) {
+                Ok((g, _)) => guard = g,
+                Err(e) => guard = e.into_inner().0,
+            }
+        }
+        *guard
+    } else {
+        false
+    };
+    if is_exited {
+        let _ = handle.join();
+    } else {
+        tracing::warn!("background transport thread did not exit within timeout; detaching");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +318,44 @@ mod tests {
 
         let adapter_only = "BluetoothLE#BluetoothLEaa:bb:cc:dd:ee:ff";
         assert_eq!(parse_mac_from_device_id(adapter_only), None);
+
+        // Edge cases: colon-less 12-hex, invalid hex, wrong colon count, whitespace.
+        assert_eq!(
+            parse_mac_from_device_id("Bluetooth#adapter-  112233445566  "),
+            Some(0x1122_3344_5566)
+        );
+        assert_eq!(
+            parse_mac_from_device_id("Bluetooth#a-GG:22:33:44:55:66"),
+            None
+        );
+        assert_eq!(parse_mac_from_device_id("Bluetooth#a-11:22:33:44:55"), None);
+        assert_eq!(
+            parse_mac_from_device_id("Bluetooth#a-11:22:33:44:55:66:77"),
+            None
+        );
+    }
+
+    #[test]
+    fn paired_device_endpoint_connected_transitions() {
+        let mut dev = PairedDevice {
+            id: "dev-1".into(),
+            name: "Redmi Buds 8 Pro".into(),
+            ble_id: Some("ble".into()),
+            ble_address: Some(0x1122_3344_5566),
+            edr_address: Some(0x1122_3344_5566),
+            container_id: None,
+            is_connected: false,
+            ble_connected: false,
+            edr_connected: false,
+        };
+        dev.set_endpoint_connected(TransportKind::BleGatt, true);
+        assert!(dev.ble_connected && !dev.edr_connected && dev.is_connected);
+        dev.set_endpoint_connected(TransportKind::SppRfcomm, true);
+        assert!(dev.ble_connected && dev.edr_connected && dev.is_connected);
+        dev.set_endpoint_connected(TransportKind::BleGatt, false);
+        assert!(!dev.ble_connected && dev.edr_connected && dev.is_connected);
+        dev.set_endpoint_connected(TransportKind::SppRfcomm, false);
+        assert!(!dev.ble_connected && !dev.edr_connected && !dev.is_connected);
     }
 
     #[test]

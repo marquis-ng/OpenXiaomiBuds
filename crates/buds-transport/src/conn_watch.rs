@@ -7,9 +7,143 @@
 //! `GattSession`, or `StreamSocket` handle, so it holds zero Bluetooth / `MiWear` control
 //! locks while disconnected.
 
+#[cfg(any(windows, test))]
+use std::collections::{HashMap, HashSet};
+
 use tokio::sync::mpsc;
 
+#[cfg(any(windows, test))]
+use crate::parse_mac_from_device_id;
 use crate::{TransportError, TransportKind};
+
+/// Pure state machine tracking per-endpoint OS connection transitions across initial
+/// enumeration, live updates, removals, and post-restart reconciliation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct WatchState {
+    known_connected: HashMap<String, bool>,
+    prev_connected_before_restart: HashSet<String>,
+    emit_initial_connected: bool,
+    initial_done: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WatchState {
+    pub(crate) fn new(
+        emit_initial_connected: bool,
+        prev_connected_before_restart: HashSet<String>,
+    ) -> Self {
+        Self {
+            known_connected: HashMap::new(),
+            prev_connected_before_restart,
+            emit_initial_connected,
+            initial_done: false,
+        }
+    }
+
+    pub(crate) fn snapshot_connected(&self) -> HashSet<String> {
+        let mut ids: HashSet<String> = self
+            .known_connected
+            .iter()
+            .filter(|&(_, &connected)| connected)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.extend(self.prev_connected_before_restart.iter().cloned());
+        ids
+    }
+
+    pub(crate) fn on_added(
+        &mut self,
+        id: String,
+        is_conn: bool,
+        transport: TransportKind,
+    ) -> Option<OsConnectionEvent> {
+        let was_connected_before_restart = self.prev_connected_before_restart.remove(&id);
+        let prev = self.known_connected.insert(id.clone(), is_conn);
+        if (self.initial_done || self.emit_initial_connected) && is_conn && prev != Some(true) {
+            let mac_address = parse_mac_from_device_id(&id);
+            Some(OsConnectionEvent {
+                device_id: id,
+                mac_address,
+                transport,
+                connected: true,
+            })
+        } else if !is_conn && was_connected_before_restart {
+            let mac_address = parse_mac_from_device_id(&id);
+            Some(OsConnectionEvent {
+                device_id: id,
+                mac_address,
+                transport,
+                connected: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_updated(
+        &mut self,
+        id: String,
+        is_conn: bool,
+        transport: TransportKind,
+    ) -> Option<OsConnectionEvent> {
+        let was_connected_before_restart = self.prev_connected_before_restart.remove(&id);
+        let prev = self.known_connected.insert(id.clone(), is_conn);
+        let connected_live = is_conn
+            && (prev == Some(false)
+                || ((self.initial_done || self.emit_initial_connected) && prev != Some(true)));
+        let disconnected_live = !is_conn && (prev == Some(true) || was_connected_before_restart);
+        if connected_live || disconnected_live {
+            let mac_address = parse_mac_from_device_id(&id);
+            Some(OsConnectionEvent {
+                device_id: id,
+                mac_address,
+                transport,
+                connected: is_conn,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_removed(
+        &mut self,
+        id: String,
+        transport: TransportKind,
+    ) -> Option<OsConnectionEvent> {
+        let was_prev = self.prev_connected_before_restart.remove(&id);
+        if self.known_connected.remove(&id) == Some(true) || was_prev {
+            let mac_address = parse_mac_from_device_id(&id);
+            Some(OsConnectionEvent {
+                device_id: id,
+                mac_address,
+                transport,
+                connected: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_enumeration_completed(
+        &mut self,
+        transport: TransportKind,
+    ) -> Vec<OsConnectionEvent> {
+        self.initial_done = true;
+        self.prev_connected_before_restart
+            .drain()
+            .map(|id| {
+                let mac_address = parse_mac_from_device_id(&id);
+                OsConnectionEvent {
+                    device_id: id,
+                    mac_address,
+                    transport,
+                    connected: false,
+                }
+            })
+            .collect()
+    }
+}
 
 /// Event emitted when Windows reports a paired Bluetooth endpoint changing OS connection state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +184,7 @@ impl ConnectionWatcher {
 
 #[cfg(windows)]
 mod win_impl {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex, mpsc as std_mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -65,8 +199,8 @@ mod win_impl {
     use windows_core::{HSTRING, IInspectable, Interface, Ref};
 
     use super::OsConnectionEvent;
+    use crate::TransportError;
     use crate::TransportKind;
-    use crate::{TransportError, parse_mac_from_device_id};
 
     const PROP_IS_CONNECTED: &str = "System.Devices.Aep.IsConnected";
     const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(2);
@@ -84,25 +218,7 @@ mod win_impl {
         Shutdown,
     }
 
-    #[derive(Default)]
-    struct WatchState {
-        known_connected: HashMap<String, bool>,
-        prev_connected_before_restart: HashSet<String>,
-        initial_done: bool,
-    }
-
-    impl WatchState {
-        fn snapshot_connected(&self) -> HashSet<String> {
-            let mut ids: HashSet<String> = self
-                .known_connected
-                .iter()
-                .filter(|&(_, &connected)| connected)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.extend(self.prev_connected_before_restart.iter().cloned());
-            ids
-        }
-    }
+    use super::WatchState;
 
     struct WatchedDevice {
         id: u64,
@@ -144,6 +260,7 @@ mod win_impl {
 
     pub struct WinConnectionWatcher {
         ctrl_tx: std_mpsc::Sender<CtrlMsg>,
+        exited: Arc<(Mutex<bool>, std::sync::Condvar)>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -152,6 +269,8 @@ mod win_impl {
         pub fn start(tx: mpsc::UnboundedSender<OsConnectionEvent>) -> Result<Self, TransportError> {
             let (ctrl_tx, ctrl_rx) = std_mpsc::channel::<CtrlMsg>();
             let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(), TransportError>>(1);
+            let exited = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let exited_thread = Arc::clone(&exited);
             let ctrl_tx_thread = ctrl_tx.clone();
 
             let thread = std::thread::Builder::new()
@@ -340,12 +459,18 @@ mod win_impl {
 
                     drop(classic);
                     drop(ble);
+                    let (lock, cvar) = &*exited_thread;
+                    if let Ok(mut done) = lock.lock() {
+                        *done = true;
+                        cvar.notify_all();
+                    }
                 })
                 .map_err(|e| TransportError::Platform(format!("conn_watch thread failed: {e}")))?;
 
             match init_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(())) => Ok(Self {
                     ctrl_tx,
+                    exited,
                     thread: Some(thread),
                 }),
                 Ok(Err(e)) => {
@@ -373,7 +498,7 @@ mod win_impl {
         fn drop(&mut self) {
             let _ = self.ctrl_tx.send(CtrlMsg::Shutdown);
             if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+                crate::join_with_timeout(handle, &self.exited, Duration::from_millis(1_500));
             }
         }
     }
@@ -425,11 +550,10 @@ mod win_impl {
         )
         .map_err(|e| TransportError::Platform(format!("CreateWatcher failed: {e}")))?;
 
-        let state = Arc::new(Mutex::new(WatchState {
-            known_connected: HashMap::new(),
-            prev_connected_before_restart: prev_connected,
-            initial_done: false,
-        }));
+        let state = Arc::new(Mutex::new(WatchState::new(
+            emit_initial_connected,
+            prev_connected,
+        )));
 
         // Added: seed known state; notify if connected after initial scan or on post-restart enumeration
         // (e.g. after Sleep/Wake or Bluetooth radio toggle).
@@ -449,30 +573,10 @@ mod win_impl {
                         .ok()
                         .and_then(|p| read_bool_prop(&p, PROP_IS_CONNECTED))
                         .unwrap_or(false);
-                    if let Ok(mut guard) = state.lock() {
-                        let was_connected_before_restart =
-                            guard.prev_connected_before_restart.remove(&id);
-                        let prev = guard.known_connected.insert(id.clone(), is_conn);
-                        if (guard.initial_done || emit_initial_connected)
-                            && is_conn
-                            && prev != Some(true)
-                        {
-                            let mac_address = parse_mac_from_device_id(&id);
-                            let _ = tx.send(OsConnectionEvent {
-                                device_id: id,
-                                mac_address,
-                                transport,
-                                connected: true,
-                            });
-                        } else if !is_conn && was_connected_before_restart {
-                            let mac_address = parse_mac_from_device_id(&id);
-                            let _ = tx.send(OsConnectionEvent {
-                                device_id: id,
-                                mac_address,
-                                transport,
-                                connected: false,
-                            });
-                        }
+                    if let Ok(mut guard) = state.lock()
+                        && let Some(ev) = guard.on_added(id, is_conn, transport)
+                    {
+                        let _ = tx.send(ev);
                     }
                     Ok(())
                 },
@@ -485,7 +589,7 @@ mod win_impl {
         };
 
         // Updated: fire on a real false -> true transition (even before EnumerationCompleted)
-        // or an unknown -> true transition once initial enumeration completes.
+        // or an unknown -> true transition once initial enumeration completes (or on post-restart).
         let updated_token = {
             let state = Arc::clone(&state);
             let tx = tx.clone();
@@ -504,20 +608,10 @@ mod win_impl {
                     else {
                         return Ok(());
                     };
-                    if let Ok(mut guard) = state.lock() {
-                        let prev = guard.known_connected.insert(id.clone(), is_conn);
-                        let connected_live = is_conn
-                            && (prev == Some(false) || (guard.initial_done && prev != Some(true)));
-                        let disconnected_live = !is_conn && prev == Some(true);
-                        if connected_live || disconnected_live {
-                            let mac_address = parse_mac_from_device_id(&id);
-                            let _ = tx.send(OsConnectionEvent {
-                                device_id: id,
-                                mac_address,
-                                transport,
-                                connected: is_conn,
-                            });
-                        }
+                    if let Ok(mut guard) = state.lock()
+                        && let Some(ev) = guard.on_updated(id, is_conn, transport)
+                    {
+                        let _ = tx.send(ev);
                     }
                     Ok(())
                 },
@@ -555,17 +649,9 @@ mod win_impl {
                     };
                     if let Ok(id) = update.Id().map(|s| s.to_string_lossy())
                         && let Ok(mut guard) = state.lock()
+                        && let Some(ev) = guard.on_removed(id, transport)
                     {
-                        let was_prev = guard.prev_connected_before_restart.remove(&id);
-                        if guard.known_connected.remove(&id) == Some(true) || was_prev {
-                            let mac_address = parse_mac_from_device_id(&id);
-                            let _ = tx.send(OsConnectionEvent {
-                                device_id: id,
-                                mac_address,
-                                transport,
-                                connected: false,
-                            });
-                        }
+                        let _ = tx.send(ev);
                     }
                     Ok(())
                 },
@@ -583,15 +669,8 @@ mod win_impl {
             let handler = TypedEventHandler::new(
                 move |_w: Ref<'_, DeviceWatcher>, _args: Ref<'_, IInspectable>| {
                     if let Ok(mut guard) = state.lock() {
-                        guard.initial_done = true;
-                        for id in guard.prev_connected_before_restart.drain() {
-                            let mac_address = parse_mac_from_device_id(&id);
-                            let _ = tx.send(OsConnectionEvent {
-                                device_id: id,
-                                mac_address,
-                                transport,
-                                connected: false,
-                            });
+                        for ev in guard.on_enumeration_completed(transport) {
+                            let _ = tx.send(ev);
                         }
                     }
                     Ok(())
@@ -632,5 +711,91 @@ mod win_impl {
         let val = props.Lookup(&HSTRING::from(key)).ok()?;
         let pv: IPropertyValue = val.cast().ok()?;
         pv.GetBoolean().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEV_A: &str = "Bluetooth#Bluetoothaa:bb:cc:dd:ee:ff-11:22:33:44:55:66";
+    const DEV_B: &str = "BluetoothLE#BluetoothLEaa:bb:cc:dd:ee:ff-AA:BB:CC:DD:EE:FF";
+
+    #[test]
+    fn initial_enumeration_suppresses_initial_connected_and_emits_live_transitions() {
+        let mut st = WatchState::new(false, HashSet::new());
+        // Initial Added(connected=true) is suppressed when emit_initial_connected=false.
+        assert_eq!(
+            st.on_added(DEV_A.into(), true, TransportKind::SppRfcomm),
+            None
+        );
+        assert_eq!(
+            st.on_added(DEV_B.into(), false, TransportKind::BleGatt),
+            None
+        );
+        assert_eq!(
+            st.on_enumeration_completed(TransportKind::SppRfcomm),
+            vec![]
+        );
+
+        // Live false -> true emits connected=true.
+        let ev = st
+            .on_updated(DEV_B.into(), true, TransportKind::BleGatt)
+            .unwrap();
+        assert!(ev.connected);
+        assert_eq!(ev.mac_address, Some(0xAABB_CCDD_EEFF));
+
+        // Duplicate true -> true is suppressed.
+        assert_eq!(
+            st.on_updated(DEV_B.into(), true, TransportKind::BleGatt),
+            None
+        );
+
+        // Live true -> false emits connected=false.
+        let ev = st
+            .on_updated(DEV_B.into(), false, TransportKind::BleGatt)
+            .unwrap();
+        assert!(!ev.connected);
+    }
+
+    #[test]
+    fn post_restart_reconciliation_and_updated_before_added_race() {
+        // Regression for B23: Updated arriving before Added on post-restart enumeration.
+        let prev: HashSet<String> = [DEV_A.to_string()].into_iter().collect();
+        let mut st = WatchState::new(true, prev);
+
+        // DEV_B gets Updated(true) BEFORE Added(true) while initial_done == false.
+        let ev = st
+            .on_updated(DEV_B.into(), true, TransportKind::BleGatt)
+            .expect("post-restart Updated(true) before Added must emit connected=true");
+        assert!(ev.connected);
+        // Subsequent Added(true) must not double-emit.
+        assert_eq!(
+            st.on_added(DEV_B.into(), true, TransportKind::BleGatt),
+            None
+        );
+
+        // DEV_A was connected before restart and never reappeared -> EnumerationCompleted emits disconnect.
+        let drained = st.on_enumeration_completed(TransportKind::SppRfcomm);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].device_id, DEV_A);
+        assert!(!drained[0].connected);
+    }
+
+    #[test]
+    fn removed_and_snapshot_connected_cover_both_maps() {
+        let prev: HashSet<String> = [DEV_A.to_string()].into_iter().collect();
+        let mut st = WatchState::new(true, prev);
+        let _ = st.on_added(DEV_B.into(), true, TransportKind::BleGatt);
+
+        let snap = st.snapshot_connected();
+        assert!(snap.contains(DEV_A));
+        assert!(snap.contains(DEV_B));
+
+        let ev = st
+            .on_removed(DEV_A.into(), TransportKind::SppRfcomm)
+            .unwrap();
+        assert!(!ev.connected);
+        assert!(!st.snapshot_connected().contains(DEV_A));
     }
 }

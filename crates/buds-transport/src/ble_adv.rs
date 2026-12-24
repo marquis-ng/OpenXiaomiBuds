@@ -22,6 +22,8 @@ pub struct PassiveAdvertWatcher {
     #[cfg(windows)]
     ctrl_tx: Option<std::sync::mpsc::Sender<AdvCtrl>>,
     #[cfg(windows)]
+    exited: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    #[cfg(windows)]
     thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(not(windows))]
     _phantom: (),
@@ -35,7 +37,11 @@ impl Drop for PassiveAdvertWatcher {
                 let _ = tx.send(AdvCtrl::Stop);
             }
             if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+                crate::join_with_timeout(
+                    handle,
+                    &self.exited,
+                    std::time::Duration::from_millis(1_500),
+                );
             }
         }
     }
@@ -64,6 +70,8 @@ impl PassiveAdvertWatcher {
 
         let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<AdvCtrl>();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), TransportError>>(1);
+        let exited = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let exited_thread = std::sync::Arc::clone(&exited);
         let stopped_tx = ctrl_tx.clone();
 
         let thread = std::thread::Builder::new()
@@ -177,7 +185,16 @@ impl PassiveAdvertWatcher {
                         return;
                     }
                 };
-                let stopped_token = watcher.Stopped(&stopped_handler).ok();
+                let stopped_token = match watcher.Stopped(&stopped_handler) {
+                    Ok(tok) => Some(tok),
+                    Err(err) => {
+                        tracing::warn!(
+                            ?err,
+                            "failed to subscribe to BLE advertisement watcher Stopped event"
+                        );
+                        None
+                    }
+                };
                 let _ = init_tx.send(Ok(()));
 
                 let mut backoff = Duration::from_secs(2);
@@ -245,12 +262,18 @@ impl PassiveAdvertWatcher {
                     let _ = watcher.RemoveStopped(tok);
                 }
                 let _ = watcher.RemoveReceived(rx_token);
+                let (lock, cvar) = &*exited_thread;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
             })
             .map_err(|e| TransportError::Platform(e.to_string()))?;
 
         match init_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
                 ctrl_tx: Some(ctrl_tx),
+                exited,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {

@@ -96,13 +96,26 @@ fn is_transient_ble_connect_err(err: &TransportError) -> bool {
 enum SessionLink {
     Ble(BleGattLink),
     Spp(SppSessionLink),
+    #[cfg(test)]
+    Mock(tests::MockLink),
 }
 
 impl SessionLink {
+    fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        run_blocking(|| match self {
+            Self::Ble(link) => link.write(data),
+            Self::Spp(link) => link.write(data),
+            #[cfg(test)]
+            Self::Mock(link) => link.write(data),
+        })
+    }
+
     fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), TransportError> {
         run_blocking(|| match self {
             Self::Ble(link) => link.write_with_timeout(data, timeout),
             Self::Spp(link) => link.write_with_timeout(data, timeout),
+            #[cfg(test)]
+            Self::Mock(link) => link.write_with_timeout(data, timeout),
         })
     }
 
@@ -110,6 +123,8 @@ impl SessionLink {
         match self {
             Self::Ble(link) => link.is_closed(),
             Self::Spp(link) => link.is_closed(),
+            #[cfg(test)]
+            Self::Mock(link) => link.is_closed(),
         }
     }
 
@@ -117,6 +132,8 @@ impl SessionLink {
         run_blocking(|| match self {
             Self::Ble(link) => link.close(),
             Self::Spp(link) => link.close(),
+            #[cfg(test)]
+            Self::Mock(link) => link.close(),
         });
     }
 }
@@ -166,8 +183,13 @@ impl BudsSession {
                 }
             }
         }
-        let skip_dup_ble_id = device.ble_address.is_some()
+        let same_ble_mac = device.ble_address.is_some()
             && device.ble_id.as_deref().and_then(parse_mac_from_device_id) == device.ble_address;
+        // Skip duplicate `connect_by_id` when the device already responded without `0xAF00`
+        // (avoids burning 10–15 s retrying the same MAC); still allow `FromIdAsync` fallback on
+        // lookup/platform/timeout errors where `FromBluetoothAddressAsync` could not resolve the bond.
+        let skip_dup_ble_id =
+            same_ble_mac && matches!(ble_err, Some(TransportError::ControlServiceNotFound(_)));
         if !skip_dup_ble_id && let Some(ble_id) = &device.ble_id {
             let dev_id = ble_id.clone();
             match Self::connect_ble_with_retry(
@@ -238,14 +260,14 @@ impl BudsSession {
             }
             Err(err) => return Err((err, false)),
         };
-        Self::finish_ble_handshake(link, rx, events_tx)
+        Self::finish_ble_handshake(SessionLink::Ble(link), rx, events_tx)
             .await
             .map_err(|e| (e, did_retry))
     }
 
     #[allow(clippy::too_many_lines)]
     async fn finish_ble_handshake(
-        link: BleGattLink,
+        mut link: SessionLink,
         mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
         events_tx: mpsc::UnboundedSender<SessionEvent>,
     ) -> Result<(Self, TargetInfo), TransportError> {
@@ -261,12 +283,13 @@ impl BudsSession {
             if attempt > 1 {
                 while rx.try_recv().is_ok() {}
             }
-            if let Err(err) = run_blocking(|| link.write(&first_msg)) {
+            if let Err(err) = link.write(&first_msg) {
                 last_err = Some(err);
                 break;
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let mut protocol_error = false;
+            let mut write_failed = false;
 
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -275,35 +298,45 @@ impl BudsSession {
                     break;
                 }
                 match tokio::time::timeout(remaining, rx.recv()).await {
-                    Ok(Some(bytes)) => match auth.on_notify(&bytes) {
-                        Ok(BleAuthAction::SendRaw(reply)) => {
-                            if let Err(err) = run_blocking(|| link.write(&reply)) {
-                                last_err = Some(err);
-                                protocol_error = true;
-                                break;
+                    Ok(Some(bytes)) => {
+                        let mut input: &[u8] = &bytes;
+                        loop {
+                            match auth.on_notify(input) {
+                                Ok(BleAuthAction::SendRaw(reply)) => {
+                                    if let Err(err) = link.write(&reply) {
+                                        last_err = Some(err);
+                                        write_failed = true;
+                                        break;
+                                    }
+                                    // Drain any coalesced next auth message already buffered in `auth`.
+                                    input = &[];
+                                }
+                                Ok(BleAuthAction::Continue) => break,
+                                Ok(BleAuthAction::Authenticated) => {
+                                    authenticated = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(attempt, %err, "BLE auth packet rejected; retrying");
+                                    last_err = Some(TransportError::Protocol(err));
+                                    protocol_error = true;
+                                    break;
+                                }
                             }
                         }
-                        Ok(BleAuthAction::Continue) => {}
-                        Ok(BleAuthAction::Authenticated) => {
-                            authenticated = true;
+                        if authenticated || protocol_error || write_failed {
                             break;
                         }
-                        Err(err) => {
-                            tracing::warn!(attempt, %err, "BLE auth packet rejected; retrying");
-                            last_err = Some(TransportError::Protocol(err));
-                            protocol_error = true;
-                            break;
-                        }
-                    },
+                    }
                     Ok(None) => {
-                        run_blocking(|| link.close());
+                        link.close();
                         return Err(TransportError::Closed);
                     }
                     Err(_) => break,
                 }
             }
 
-            if authenticated {
+            if authenticated || write_failed {
                 break;
             }
             // Only reuse the same challenge on a timeout if the device never replied to our
@@ -318,7 +351,7 @@ impl BudsSession {
         }
 
         if !authenticated {
-            run_blocking(|| link.close());
+            link.close();
             return Err(last_err.unwrap_or(TransportError::Protocol(
                 buds_protocol::ProtocolError::AuthFailed("exhausted 3 BLE auth attempts"),
             )));
@@ -332,13 +365,22 @@ impl BudsSession {
             decoder.push(&trailing)
         };
 
+        let (staged_tx, mut staged_rx) = mpsc::unbounded_channel();
         let mut session = Self {
-            link: SessionLink::Ble(link),
+            link,
             rx,
             decoder,
             verified_configs: HashSet::new(),
             active_find_mask: 0,
-            events_tx,
+            events_tx: staged_tx,
+        };
+
+        let target_info = match session.read_target_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                session.close_quiet().await;
+                return Err(err);
+            }
         };
         for frame in initial_frames {
             if frame.is_command()
@@ -348,24 +390,19 @@ impl BudsSession {
                 return Err(err);
             }
         }
-
-        let target_info = match session.read_target_info().await {
-            Ok(info) => info,
-            Err(err) => {
-                session.close_quiet().await;
-                return Err(err);
-            }
-        };
+        session.events_tx = events_tx;
         let _ = session.events_tx.send(SessionEvent::Connected {
             transport: TransportKind::BleGatt,
             info: target_info.clone(),
         });
+        while let Ok(evt) = staged_rx.try_recv() {
+            let _ = session.events_tx.send(evt);
+        }
         Ok((session, target_info))
     }
 
     /// Connects over Classic RFCOMM/SPP, runs framed `0x50`/`0x51` mutual
     /// authentication, queries `GET_TARGET_INFO`, and returns the ready session.
-    #[allow(clippy::too_many_lines)]
     async fn connect_spp(
         edr_addr: u64,
         events_tx: mpsc::UnboundedSender<SessionEvent>,
@@ -376,7 +413,7 @@ impl BudsSession {
         // Give the outer timeout a small margin over the inner deadline so `SppSessionLink::connect`
         // always closes its WinRT handles deterministically before the outer guard fires.
         let outer_timeout = SPP_CONNECT_TIMEOUT + Duration::from_secs(2);
-        let (mut link, mut rx) = tokio::time::timeout(outer_timeout, connect_fut)
+        let (link, rx) = tokio::time::timeout(outer_timeout, connect_fut)
             .await
             .map_err(|_| {
                 TransportError::Timeout(
@@ -385,6 +422,15 @@ impl BudsSession {
             })?
             .map_err(|e| TransportError::Platform(e.to_string()))??;
 
+        Self::finish_spp_handshake(SessionLink::Spp(link), rx, events_tx).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn finish_spp_handshake(
+        mut link: SessionLink,
+        mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        events_tx: mpsc::UnboundedSender<SessionEvent>,
+    ) -> Result<(Self, TargetInfo), TransportError> {
         // Reserve 2 monotonic sequence numbers for outgoing `0x50` and `0x51`.
         let start_seq = NEXT_OPCODE_SN.fetch_add(2, Ordering::Relaxed);
         let mut auth = SppAuthMachine::new_with_seq(random_challenge()?, start_seq);
@@ -392,8 +438,8 @@ impl BudsSession {
         let first_frame = auth.start();
         let first_encoded = first_frame.encode();
 
-        if let Err(err) = run_blocking(|| link.write(&first_encoded)) {
-            run_blocking(|| link.close());
+        if let Err(err) = link.write(&first_encoded) {
+            link.close();
             return Err(err);
         }
 
@@ -426,7 +472,7 @@ impl BudsSession {
                         match auth.on_frame(&frame) {
                             Ok(SppAuthAction::SendFrame(reply)) => {
                                 let encoded = reply.encode();
-                                if let Err(err) = run_blocking(|| link.write(&encoded)) {
+                                if let Err(err) = link.write(&encoded) {
                                     auth_err = Some(err);
                                     break;
                                 }
@@ -452,12 +498,10 @@ impl BudsSession {
                                 reason,
                             }) => {
                                 // Transmit `0x51 pairResult=1` (or `0x51` ACK), then close channel.
-                                let _ = run_blocking(|| {
-                                    link.write_with_timeout(
-                                        &reply.encode(),
-                                        Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
-                                    )
-                                });
+                                let _ = link.write_with_timeout(
+                                    &reply.encode(),
+                                    Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
+                                );
                                 let error = buds_protocol::ProtocolError::AuthFailed(reason);
                                 tracing::warn!(%error, "SPP auth rejected; closing channel");
                                 auth_err = Some(TransportError::Protocol(error));
@@ -470,16 +514,20 @@ impl BudsSession {
                                         .is_some_and(|c| c.opcode == opcode::AUTH_RESULT)
                                 {
                                     pending_cmd = None;
+                                    stage_deadline =
+                                        tokio::time::Instant::now() + SPP_AUTH_RESULT_TIMEOUT;
                                 }
                             }
                             Ok(SppAuthAction::Authenticated(reply)) => {
-                                if let Some(ack) = reply {
-                                    let _ = run_blocking(|| {
-                                        link.write_with_timeout(
-                                            &ack.encode(),
-                                            Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
-                                        )
-                                    });
+                                if let Some(ack) = reply
+                                    && let Err(err) = link.write_with_timeout(
+                                        &ack.encode(),
+                                        Duration::from_millis(UNSOLICITED_ACK_TIMEOUT_MS),
+                                    )
+                                {
+                                    tracing::warn!(%err, "failed to send final SPP auth 0x51 ACK");
+                                    auth_err = Some(err);
+                                    break;
                                 }
                                 authenticated = true;
                                 trailing_frames.extend(frame_iter);
@@ -497,7 +545,7 @@ impl BudsSession {
                     }
                 }
                 Ok(None) => {
-                    run_blocking(|| link.close());
+                    link.close();
                     return Err(TransportError::Closed);
                 }
                 Err(_) => {
@@ -516,7 +564,7 @@ impl BudsSession {
                                 resend = cmd.resends,
                                 "SPP auth command timed out; resending same packet"
                             );
-                            if let Err(err) = run_blocking(|| link.write(&cmd.encoded)) {
+                            if let Err(err) = link.write(&cmd.encoded) {
                                 auth_err = Some(err);
                                 break;
                             }
@@ -543,29 +591,21 @@ impl BudsSession {
         }
 
         if !authenticated {
-            run_blocking(|| link.close());
+            link.close();
             return Err(auth_err.unwrap_or(TransportError::Protocol(
                 buds_protocol::ProtocolError::AuthFailed("SPP auth failed"),
             )));
         }
 
+        let (staged_tx, mut staged_rx) = mpsc::unbounded_channel();
         let mut session = Self {
-            link: SessionLink::Spp(link),
+            link,
             rx,
             decoder,
             verified_configs: HashSet::new(),
             active_find_mask: 0,
-            events_tx,
+            events_tx: staged_tx,
         };
-
-        for frame in trailing_frames {
-            if frame.is_command()
-                && let Err(err) = session.handle_unsolicited(&frame)
-            {
-                session.close_quiet().await;
-                return Err(err);
-            }
-        }
 
         let target_info = match session.read_target_info().await {
             Ok(info) => info,
@@ -574,10 +614,22 @@ impl BudsSession {
                 return Err(err);
             }
         };
+        for frame in trailing_frames {
+            if frame.is_command()
+                && let Err(err) = session.handle_unsolicited(&frame)
+            {
+                session.close_quiet().await;
+                return Err(err);
+            }
+        }
+        session.events_tx = events_tx;
         let _ = session.events_tx.send(SessionEvent::Connected {
             transport: TransportKind::SppRfcomm,
             info: target_info.clone(),
         });
+        while let Ok(evt) = staged_rx.try_recv() {
+            let _ = session.events_tx.send(evt);
+        }
         Ok((session, target_info))
     }
 
@@ -912,6 +964,7 @@ impl BudsSession {
     ) -> Result<(), TransportError> {
         let bits = Self::find_target_bits(target);
         let prev_mask = self.active_find_mask;
+        let added_bits = bits & !prev_mask;
         if ringing {
             // Mark optimistically before transmit so a timeout after the buds already started
             // ringing still sends a stop on teardown.
@@ -930,7 +983,9 @@ impl BudsSession {
             }
             Err(err) => {
                 if ringing && !matches!(err, TransportError::Timeout(_)) {
-                    self.active_find_mask = prev_mask;
+                    // Only clear bits we added, preserving any unsolicited stop notifications
+                    // that arrived during the exchange.
+                    self.active_find_mask &= !added_bits;
                 }
                 Err(err)
             }
@@ -961,7 +1016,111 @@ impl BudsSession {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    use buds_protocol::auth::BLE_PASS_TOKEN;
+    use buds_protocol::cipher::auth_transform;
+    use buds_protocol::commands::config_id;
+    use buds_protocol::frame::flags;
+    use buds_protocol::tlv::{DeviceConfigTlv, ShortTlv};
+
     use super::*;
+
+    type WriteHook = Box<dyn FnMut(&[u8], usize) -> Result<(), TransportError> + Send>;
+
+    pub(super) struct MockLink {
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+        closed: Arc<AtomicBool>,
+        write_count: usize,
+        on_write: WriteHook,
+    }
+
+    impl MockLink {
+        fn new(
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+            closed: Arc<AtomicBool>,
+            on_write: impl FnMut(&[u8], usize) -> Result<(), TransportError> + Send + 'static,
+        ) -> Self {
+            Self {
+                written,
+                closed,
+                write_count: 0,
+                on_write: Box::new(on_write),
+            }
+        }
+
+        pub(super) fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            self.write_with_timeout(data, Duration::from_secs(2))
+        }
+
+        pub(super) fn write_with_timeout(
+            &mut self,
+            data: &[u8],
+            _timeout: Duration,
+        ) -> Result<(), TransportError> {
+            if self.is_closed() {
+                return Err(TransportError::Closed);
+            }
+            let idx = self.write_count;
+            self.write_count += 1;
+            self.written.lock().unwrap().push(data.to_vec());
+            (self.on_write)(data, idx)
+        }
+
+        pub(super) fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn close(self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct MockSessionParts {
+        session: BudsSession,
+        rx_tx: mpsc::UnboundedSender<Vec<u8>>,
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    fn make_mock_session(
+        on_write: impl FnMut(&[u8], usize) -> Result<(), TransportError> + Send + 'static,
+    ) -> MockSessionParts {
+        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let link = SessionLink::Mock(MockLink::new(
+            Arc::clone(&written),
+            Arc::clone(&closed),
+            on_write,
+        ));
+        let session = BudsSession {
+            link,
+            rx,
+            decoder: FrameDecoder::new(),
+            verified_configs: HashSet::new(),
+            active_find_mask: 0,
+            events_tx,
+        };
+        MockSessionParts {
+            session,
+            rx_tx,
+            written,
+        }
+    }
+
+    fn rcsp_response(opcode: u8, seq: u8, status: u8, params: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(2 + params.len());
+        payload.push(status);
+        payload.push(seq);
+        payload.extend_from_slice(params);
+        RcspFrame {
+            flags: flags::RESPONSE,
+            opcode,
+            payload,
+        }
+        .encode()
+    }
 
     #[test]
     fn run_blocking_works_on_multi_thread_and_current_thread_runtimes() {
@@ -998,5 +1157,324 @@ mod tests {
         assert!(!is_transient_ble_connect_err(&TransportError::Platform(
             "invalid device id".to_string()
         )));
+    }
+
+    #[tokio::test]
+    async fn ble_handshake_handles_coalesced_auth_packets_and_emits_connected_first() {
+        // Regressions for B11 (coalesced 0x01||T(R1) + 0x00||R2) and B25 (Connected before unsolicited)
+        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_tx = rx_tx.clone();
+        let device_r2 = [0xA5u8; 16];
+
+        let link = SessionLink::Mock(MockLink::new(
+            Arc::clone(&written),
+            Arc::clone(&closed),
+            move |data, idx| {
+                match idx {
+                    0 => {
+                        // Host sent 0x00 || R1; reply with coalesced 0x01||T(R1) AND 0x00||R2!
+                        let r1: [u8; 16] = data[1..17].try_into().unwrap();
+                        let mut combined = Vec::with_capacity(34);
+                        combined.push(0x01);
+                        combined.extend_from_slice(&auth_transform(&r1));
+                        combined.push(0x00);
+                        combined.extend_from_slice(&device_r2);
+                        let _ = peer_tx.send(combined);
+                    }
+                    1 => {
+                        // Host sent BLE_PASS_TOKEN; nothing to send since R2 was coalesced.
+                        assert_eq!(data, BLE_PASS_TOKEN);
+                    }
+                    2 => {
+                        // Host sent 0x01 || T(R2); reply with BLE_PASS_TOKEN + trailing battery status.
+                        assert_eq!(data[0], 0x01);
+                        assert_eq!(&data[1..17], &auth_transform(&device_r2));
+                        let mut pkt = BLE_PASS_TOKEN.to_vec();
+                        let bat_tlv = ShortTlv::new(0x00, vec![80, 90, 100]).encode().unwrap();
+                        pkt.extend_from_slice(
+                            &RcspFrame::command(opcode::REPORT_DEVICE_STATUS, 7, &bat_tlv, false)
+                                .encode(),
+                        );
+                        let _ = peer_tx.send(pkt);
+                    }
+                    3 => {
+                        // GET_TARGET_INFO
+                        let (frame, _) = RcspFrame::decode(data).unwrap();
+                        assert_eq!(frame.opcode, opcode::GET_TARGET_INFO);
+                        let seq = frame.command_sequence().unwrap();
+                        let name_tlv = ShortTlv::new(0x00, b"TestBuds".to_vec()).encode().unwrap();
+                        let _ = peer_tx.send(rcsp_response(
+                            opcode::GET_TARGET_INFO,
+                            seq,
+                            0x00,
+                            &name_tlv,
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        ));
+
+        let (session, info) = BudsSession::finish_ble_handshake(link, rx, events_tx)
+            .await
+            .expect("coalesced BLE handshake should succeed without timeout");
+        assert_eq!(info.name.as_deref(), Some("TestBuds"));
+
+        // Connected must arrive BEFORE the trailing BatteryUpdated event (B25).
+        let first_ev = events_rx.try_recv().unwrap();
+        assert!(matches!(first_ev, SessionEvent::Connected { .. }));
+        let second_ev = events_rx.try_recv().unwrap();
+        assert!(matches!(second_ev, SessionEvent::BatteryUpdated(_)));
+
+        session.close_quiet().await;
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn spp_handshake_propagates_final_ack_write_failure() {
+        // Regression for B7: failing write on final 0x51 ACK must fail auth and close link.
+        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_tx = rx_tx.clone();
+        let device_r2 = [0x5Au8; 16];
+
+        let link = SessionLink::Mock(MockLink::new(
+            Arc::clone(&written),
+            Arc::clone(&closed),
+            move |data, idx| {
+                let (frame, _) = RcspFrame::decode(data).unwrap();
+                match idx {
+                    0 => {
+                        // Host 0x50 challenge -> reply 0x50 response with T(R1)
+                        let seq = frame.command_sequence().unwrap();
+                        let r1: [u8; 16] = frame.command_params()[1..17].try_into().unwrap();
+                        let mut params = vec![0x02];
+                        params.extend_from_slice(&auth_transform(&r1));
+                        let _ =
+                            peer_tx.send(rcsp_response(opcode::AUTH_CHALLENGE, seq, 0x00, &params));
+                    }
+                    1 => {
+                        // Host 0x51 result -> reply 0x51 ACK + reverse 0x50 challenge
+                        let seq = frame.command_sequence().unwrap();
+                        let _ = peer_tx.send(rcsp_response(opcode::AUTH_RESULT, seq, 0x00, &[]));
+                        let mut chal = vec![0x02];
+                        chal.extend_from_slice(&device_r2);
+                        let _ = peer_tx.send(
+                            RcspFrame::command(opcode::AUTH_CHALLENGE, 9, &chal, true).encode(),
+                        );
+                    }
+                    2 => {
+                        // Host 0x50 response -> device sends 0x51 pairResult=0
+                        let _ = peer_tx.send(
+                            RcspFrame::command(opcode::AUTH_RESULT, 10, &[0x02, 0x00], true)
+                                .encode(),
+                        );
+                    }
+                    3 => {
+                        // Host tries to send final 0x51 ACK -> simulate write failure!
+                        return Err(TransportError::Timeout(400));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        ));
+
+        let err = BudsSession::finish_spp_handshake(link, rx, events_tx)
+            .await
+            .expect_err("final 0x51 ACK write failure must fail auth");
+        assert!(matches!(err, TransportError::Timeout(400)));
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn read_before_write_guard_and_canonical_spatial_mapping() {
+        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_tx = rx_tx.clone();
+
+        let link = SessionLink::Mock(MockLink::new(
+            Arc::clone(&written),
+            Arc::clone(&closed),
+            move |data, _idx| {
+                let (frame, _) = RcspFrame::decode(data).unwrap();
+                let seq = frame.command_sequence().unwrap();
+                if frame.opcode == opcode::GET_DEVICE_CONFIG {
+                    // Return valid 0x001E (canonical read ID) and empty 0x000D (empty must NOT verify 0x000D).
+                    let mut resp =
+                        DeviceConfigTlv::new(config_id::SPATIAL_AUDIO_CONFIG, vec![0x01])
+                            .encode()
+                            .unwrap();
+                    resp.extend_from_slice(
+                        &DeviceConfigTlv::new(config_id::LOW_LATENCY, vec![])
+                            .encode()
+                            .unwrap(),
+                    );
+                    let _ =
+                        peer_tx.send(rcsp_response(opcode::GET_DEVICE_CONFIG, seq, 0x00, &resp));
+                } else {
+                    let _ = peer_tx.send(rcsp_response(frame.opcode, seq, 0x00, &[]));
+                }
+                Ok(())
+            },
+        ));
+        let mut session = BudsSession {
+            link,
+            rx,
+            decoder: FrameDecoder::new(),
+            verified_configs: HashSet::new(),
+            active_find_mask: 0,
+            events_tx,
+        };
+
+        // Unverified write must be refused before touching transport.
+        assert!(matches!(
+            session
+                .write_verified_config(config_id::LOW_LATENCY, vec![0x01])
+                .await,
+            Err(TransportError::ConfigNotVerifiedByRead(
+                config_id::LOW_LATENCY
+            ))
+        ));
+        assert!(written.lock().unwrap().is_empty());
+
+        // Reading verifies 0x001E (non-empty) but NOT 0x000D (empty).
+        let _ = session
+            .read_configs(&[config_id::SPATIAL_AUDIO_CONFIG, config_id::LOW_LATENCY])
+            .await
+            .unwrap();
+        assert!(session.is_config_verified(config_id::SPATIAL_AUDIO_CONFIG));
+        assert!(!session.is_config_verified(config_id::LOW_LATENCY));
+
+        // Canonical mapping: verifying 0x001E allows writing 0x001D (SPATIAL_AUDIO).
+        session
+            .write_verified_config(config_id::SPATIAL_AUDIO, vec![0x01])
+            .await
+            .expect("0x001D should be allowed once 0x001E is verified");
+        assert!(matches!(
+            session
+                .write_verified_config(config_id::LOW_LATENCY, vec![0x01])
+                .await,
+            Err(TransportError::ConfigNotVerifiedByRead(
+                config_id::LOW_LATENCY
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn find_device_rollback_preserves_unsolicited_stop_and_stops_on_close() {
+        // Regression for B8
+        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_tx = rx_tx.clone();
+
+        let link = SessionLink::Mock(MockLink::new(
+            Arc::clone(&written),
+            Arc::clone(&closed),
+            move |data, idx| {
+                let (frame, _) = RcspFrame::decode(data).unwrap();
+                let seq = frame.command_sequence().unwrap();
+                match idx {
+                    0 => {
+                        // Start Left succeeds.
+                        let _ = peer_tx.send(rcsp_response(frame.opcode, seq, 0x00, &[]));
+                    }
+                    1 => {
+                        // While starting Right, earbuds send unsolicited stop for Left (0x0009 = [0, 1])
+                        // AND reject the Right start with status 0x01.
+                        let stop_tlv = DeviceConfigTlv::new(config_id::FIND_DEVICE, vec![0, 1])
+                            .encode()
+                            .unwrap();
+                        let _ = peer_tx.send(
+                            RcspFrame::command(opcode::NOTIFY_DEVICE_CONFIG, 5, &stop_tlv, false)
+                                .encode(),
+                        );
+                        let _ = peer_tx.send(rcsp_response(frame.opcode, seq, 0x01, &[]));
+                    }
+                    _ => {
+                        let _ = peer_tx.send(rcsp_response(frame.opcode, seq, 0x00, &[]));
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let mut session = BudsSession {
+            link,
+            rx,
+            decoder: FrameDecoder::new(),
+            verified_configs: HashSet::new(),
+            active_find_mask: 0,
+            events_tx,
+        };
+
+        session
+            .set_find_device(true, FindTarget::Left)
+            .await
+            .unwrap();
+        assert_eq!(session.active_find_mask, 0b01);
+
+        // Right fails with RcspStatus(1), and Left was stopped via unsolicited notify -> mask must be 0!
+        assert!(matches!(
+            session.set_find_device(true, FindTarget::Right).await,
+            Err(TransportError::RcspStatus { status: 0x01, .. })
+        ));
+        assert_eq!(session.active_find_mask, 0b00);
+
+        // Now start Right successfully and verify close_quiet sends a stop command.
+        session
+            .set_find_device(true, FindTarget::Right)
+            .await
+            .unwrap();
+        assert_eq!(session.active_find_mask, 0b10);
+        let before_close = written.lock().unwrap().len();
+        session.close_quiet().await;
+        assert_eq!(written.lock().unwrap().len(), before_close + 1);
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn exchange_resends_on_timeout_and_matches_sequence() {
+        let MockSessionParts {
+            mut session,
+            rx_tx,
+            written,
+        } = make_mock_session(|_, _| Ok(()));
+        let written_ref = Arc::clone(&written);
+        let responder = tokio::spawn(async move {
+            // Wait until the first resend (2 writes total with identical packet), then respond.
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let pkts = written_ref.lock().unwrap().clone();
+                if pkts.len() >= 2 {
+                    assert_eq!(pkts[0], pkts[1], "resend must reuse exact opCodeSn");
+                    let (frame, _) = RcspFrame::decode(&pkts[0]).unwrap();
+                    let seq = frame.command_sequence().unwrap();
+                    // Send a stale response with wrong seq first, then the matching one.
+                    let _ = rx_tx.send(rcsp_response(frame.opcode, seq.wrapping_add(1), 0x00, &[]));
+                    let _ = rx_tx.send(rcsp_response(frame.opcode, seq, 0x00, &[0x42]));
+                    break;
+                }
+            }
+        });
+
+        let resp = session
+            .exchange_with_timeout(
+                RcspFrame::command(opcode::GET_DEVICE_RUN_INFO, 7, &[], true),
+                500,
+            )
+            .await
+            .unwrap();
+        responder.await.unwrap();
+        assert_eq!(resp.response_params(), &[0x42]);
     }
 }
