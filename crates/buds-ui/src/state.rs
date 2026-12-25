@@ -11,7 +11,7 @@ use buds_protocol::models::{
     MAINSTREAM_EQ_PRESETS, NoiseCycleMask, NoiseMode, NotificationVolume, SoundScene,
     SpatialAudioMode, SpatialConfig, VoiceDetectionMode, WearStatus, standard_transparency_levels,
 };
-use buds_transport::{PairedDevice, TransportKind, format_mac};
+use buds_transport::{PairedDevice, PairedDeviceScan, TransportKind, format_mac};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use windows_reactor::{ContentDialogResult, EncodedImage, KeyEventInfo};
@@ -176,6 +176,18 @@ pub struct AppState {
     /// Last firmware-confirmed raw payload per `config_id` in the active session, used to roll back
     /// optimistic UI mutations if both a config write and its follow-up readback fail.
     pub confirmed_configs: HashMap<u16, Vec<u8>>,
+    /// Merged firmware-confirmed gesture entries (`0x0002`) so partial single-gesture updates never
+    /// lose other confirmed gestures on rollback.
+    pub confirmed_gestures: Vec<GestureEntry>,
+    /// Merged firmware-confirmed noise-cycle masks (`0x000A`) per ear so single-ear updates never
+    /// lose the opposite ear on rollback.
+    pub confirmed_noise_cycle_left: Option<NoiseCycleMask>,
+    pub confirmed_noise_cycle_right: Option<NoiseCycleMask>,
+    /// Merged firmware-confirmed noise mode and per-mode levels (`0x000B`) so 1-byte mode-only
+    /// updates never lose confirmed ANC/Transparency levels on rollback.
+    pub confirmed_noise_mode: Option<NoiseMode>,
+    pub confirmed_anc_level: Option<u8>,
+    pub confirmed_transparency_level: Option<u8>,
     pub initial_probe_done: bool,
 
     // Noise control
@@ -266,6 +278,12 @@ impl Default for AppState {
             bluetooth_96k_blocked: false,
             verified_configs: HashSet::new(),
             confirmed_configs: HashMap::new(),
+            confirmed_gestures: Vec::new(),
+            confirmed_noise_cycle_left: None,
+            confirmed_noise_cycle_right: None,
+            confirmed_noise_mode: None,
+            confirmed_anc_level: None,
+            confirmed_transparency_level: None,
             initial_probe_done: false,
             noise_mode: NoiseMode::Off,
             anc_level: 0,
@@ -364,6 +382,12 @@ impl AppState {
         self.bluetooth_96k_blocked = false;
         self.verified_configs.clear();
         self.confirmed_configs.clear();
+        self.confirmed_gestures.clear();
+        self.confirmed_noise_cycle_left = None;
+        self.confirmed_noise_cycle_right = None;
+        self.confirmed_noise_mode = None;
+        self.confirmed_anc_level = None;
+        self.confirmed_transparency_level = None;
         self.initial_probe_done = false;
         self.noise_mode = NoiseMode::Off;
         self.anc_level = 0;
@@ -890,7 +914,7 @@ pub enum AppMessage {
     DeviceImageFailed {
         url: String,
     },
-    DevicesLoaded(Vec<PairedDevice>),
+    DevicesLoaded(PairedDeviceScan),
     RefreshDevicesFailed(String),
     OsDeviceConnectionChanged {
         device_id: String,
@@ -1040,12 +1064,28 @@ mod tests {
         st.verified_configs.insert(config_id::LOW_LATENCY);
         st.confirmed_configs
             .insert(config_id::LOW_LATENCY, vec![0x01]);
+        st.confirmed_gestures.push(GestureEntry {
+            gesture: GestureType::DoubleTap,
+            left: None,
+            right: None,
+        });
+        st.confirmed_noise_cycle_left = Some(NoiseCycleMask::from_raw(0x03));
+        st.confirmed_noise_cycle_right = Some(NoiseCycleMask::from_raw(0x03));
+        st.confirmed_noise_mode = Some(NoiseMode::Anc);
+        st.confirmed_anc_level = Some(2);
+        st.confirmed_transparency_level = Some(1);
         st.low_latency = true;
         st.device_image_url = Some("https://example.com/buds.png".into());
 
         st.reset_device_state(true);
         assert!(st.verified_configs.is_empty());
         assert!(st.confirmed_configs.is_empty());
+        assert_eq!(st.confirmed_gestures, Vec::new());
+        assert_eq!(st.confirmed_noise_cycle_left, None);
+        assert_eq!(st.confirmed_noise_cycle_right, None);
+        assert_eq!(st.confirmed_noise_mode, None);
+        assert_eq!(st.confirmed_anc_level, None);
+        assert_eq!(st.confirmed_transparency_level, None);
         assert!(!st.low_latency);
         assert_eq!(
             st.device_image_url.as_deref(),

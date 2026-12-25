@@ -379,24 +379,40 @@ mod imp {
         failed_code.map_or(Ok(()), Err)
     }
 
+    /// Reserves a monotonic playback generation token before offloading [`play_fit_test_cue`]
+    /// to a blocking thread, so an intervening [`stop_playback`] or [`shutdown_audio`] cancels
+    /// the pending start deterministically.
+    pub fn reserve_playback_token() -> u64 {
+        let mut state = AUDIO_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
+    }
+
     /// Starts asynchronous looping playback of the embedded ear-tip fit test audio cue,
     /// targeting the active audio render endpoint matching `target_container_id` when available
     /// and falling back to Windows' default output (`WAVE_MAPPER`).
+    ///
+    /// Returns `Ok(())` without starting audio if `expected_gen` was superseded by a newer
+    /// [`reserve_playback_token`], [`stop_playback`], or [`shutdown_audio`] call.
     #[allow(clippy::too_many_lines)]
-    pub fn play_fit_test_cue(target_container_id: Option<u128>) -> Result<(), u32> {
+    pub fn play_fit_test_cue(
+        target_container_id: Option<u128>,
+        expected_gen: u64,
+    ) -> Result<(), u32> {
         let stop = Arc::new(AtomicBool::new(false));
         let (prev, my_gen) = {
             let mut state = AUDIO_STATE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.shutting_down {
-                return Err(0);
+            if state.shutting_down || state.generation != expected_gen {
+                return Ok(());
             }
-            state.generation = state.generation.wrapping_add(1);
             if let Some(pending) = state.pending_stop.replace(Arc::clone(&stop)) {
                 pending.store(true, Ordering::Release);
             }
-            (state.active.take(), state.generation)
+            (state.active.take(), expected_gen)
         };
         if let Some(handle) = prev {
             handle.join_bounded(Duration::from_millis(500));
@@ -767,10 +783,18 @@ mod imp {
             );
             assert_eq!(parse_guid_u128("not-a-guid"), None);
         }
+
+        #[test]
+        fn stale_playback_token_is_cancelled_by_stop_playback() {
+            let token = reserve_playback_token();
+            stop_playback();
+            assert_eq!(play_fit_test_cue(None, token), Ok(()));
+        }
     }
 }
 
 #[cfg(windows)]
 pub use imp::{
-    default_audio_output_container_id, play_fit_test_cue, shutdown_audio, stop_playback,
+    default_audio_output_container_id, play_fit_test_cue, reserve_playback_token, shutdown_audio,
+    stop_playback,
 };

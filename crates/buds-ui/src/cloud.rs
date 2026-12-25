@@ -381,7 +381,7 @@ pub fn clear_cache() -> Result<(), String> {
 }
 
 /// Persists `catalog` to `%LOCALAPPDATA%\OpenXiaomiBuds\product_catalog.json`.
-fn save_cached_catalog(catalog: &ProductCatalog) {
+pub fn save_cached_catalog(catalog: &ProductCatalog) {
     let Some(path) = catalog_cache_path() else {
         return;
     };
@@ -410,7 +410,8 @@ pub fn fetch_or_load_image(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Synchronizes the Xiaomi product catalog incrementally against Xiaomi's cloud API.
+/// Synchronizes the Xiaomi product catalog incrementally against Xiaomi's cloud API
+/// without writing to disk (callers persist via [`save_cached_catalog`] after generation checks).
 #[cfg(windows)]
 pub fn sync_catalog(existing: &ProductCatalog) -> Result<ProductCatalog, String> {
     let body_json = format!(
@@ -433,7 +434,6 @@ pub fn sync_catalog(existing: &ProductCatalog) -> Result<ProductCatalog, String>
                     if let Some(result) = env.result {
                         updated.merge_resp(result);
                     }
-                    save_cached_catalog(&updated);
                     return Ok(updated);
                 }
                 Ok(env) => {

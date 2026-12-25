@@ -10,14 +10,14 @@ use buds_protocol::catalog::ProductCatalog;
 use buds_protocol::commands::{
     RESET_CUSTOM_EQ_VALUE, config_id, encode_preview_custom_eq_value, encode_scene_value,
     encode_select_custom_eq_mode, encode_set_custom_eq_value, parse_bluetooth_info_96k_blocked,
-    parse_fit_test_notify, parse_wear_status,
+    parse_find_device, parse_fit_test_notify, parse_noise_level, parse_wear_status,
 };
 use buds_protocol::models::{
     CommuteMode, EqBand, EqPreset, FindTarget, FitQuality, FitTestEvent, FitTestKind, NoiseMode,
     SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
 };
 use buds_transport::ble_adv::PassiveAdvertWatcher;
-use buds_transport::ble_gatt::list_paired_devices;
+use buds_transport::ble_gatt::list_paired_devices_scan;
 use buds_transport::conn_watch::ConnectionWatcher;
 use buds_transport::session::BudsSession;
 use buds_transport::{PairedDevice, SessionEvent, TransportError};
@@ -75,12 +75,16 @@ pub enum WorkerCommand {
         mode: NoiseMode,
         level: u8,
     },
+    SetLegacyAutoNoise {
+        enabled: bool,
+        clear_peer: Option<PeerClear>,
+    },
     SetWearDetection(bool),
     WriteConfig {
         config_id: u16,
         value: Vec<u8>,
         /// Optional mutually-exclusive peer setting to clear before writing,
-        /// and restore if the primary write fails.
+        /// and restore if the primary write fails or is silently rejected.
         clear_peer: Option<PeerClear>,
     },
     SetVoiceDetection(VoiceDetectionMode),
@@ -322,6 +326,8 @@ struct WorkerCtx {
     generation: u64,
     latest_connect_gen: Arc<AtomicU64>,
     catalog: Arc<RwLock<Option<ProductCatalog>>>,
+    catalog_gen: Arc<AtomicU64>,
+    catalog_io_lock: Arc<std::sync::Mutex<()>>,
     active_find_target: Option<FindTarget>,
     active_fit_test: Option<ActiveFitTest>,
     evt_tx: mpsc::UnboundedSender<SessionEvent>,
@@ -343,6 +349,8 @@ async fn run_worker_loop<F>(
         generation: 0,
         latest_connect_gen,
         catalog: Arc::new(RwLock::new(cloud::load_cached_catalog())),
+        catalog_gen: Arc::new(AtomicU64::new(0)),
+        catalog_io_lock: Arc::new(std::sync::Mutex::new(())),
         active_find_target: None,
         active_fit_test: None,
         evt_tx,
@@ -370,6 +378,7 @@ async fn run_worker_loop<F>(
                 } else {
                     None
                 };
+                sync_active_find_from_event(&mut ctx.active_find_target, &evt);
                 dispatch_session_event(ctx.generation, evt, &*on_msg);
                 if let Some(fit_evt) = fit_notify_event {
                     handle_fit_notify(
@@ -495,13 +504,25 @@ async fn run_worker_loop<F>(
                         .await;
                     }
                     WorkerCommand::SyncCatalog => {
+                        let my_gen = ctx.catalog_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                        let catalog_gen = Arc::clone(&ctx.catalog_gen);
+                        let catalog_io_lock = Arc::clone(&ctx.catalog_io_lock);
                         let on_msg_bg = std::sync::Arc::clone(&on_msg);
                         let catalog_store = Arc::clone(&ctx.catalog);
                         tokio::spawn(async move {
-                            let cached = tokio::task::spawn_blocking(cloud::load_cached_catalog)
-                                .await
-                                .ok()
-                                .flatten();
+                            let io_lock = Arc::clone(&catalog_io_lock);
+                            let cached = tokio::task::spawn_blocking(move || {
+                                let _io = io_lock
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                cloud::load_cached_catalog()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if catalog_gen.load(Ordering::SeqCst) != my_gen {
+                                return;
+                            }
                             if let Some(ref cat) = cached {
                                 if let Ok(mut guard) = catalog_store.write() {
                                     *guard = Some(cat.clone());
@@ -512,62 +533,53 @@ async fn run_worker_loop<F>(
                                 });
                             }
                             let seed = cached.unwrap_or_else(ProductCatalog::default);
-                            match tokio::task::spawn_blocking(move || cloud::sync_catalog(&seed)).await {
-                                Ok(Ok(updated)) => {
-                                    if let Ok(mut guard) = catalog_store.write() {
-                                        *guard = Some(updated.clone());
-                                    }
-                                    on_msg_bg(AppMessage::CatalogLoaded {
-                                        catalog: updated,
-                                        is_final: true,
-                                    });
-                                }
-                                Ok(Err(err)) => {
-                                    tracing::debug!(%err, "cloud catalog sync skipped");
-                                    on_msg_bg(AppMessage::CatalogSyncFailed);
-                                }
-                                Err(err) => {
-                                    tracing::debug!(%err, "cloud catalog sync task failed");
-                                    on_msg_bg(AppMessage::CatalogSyncFailed);
-                                }
-                            }
+                            fetch_and_persist_catalog(
+                                seed,
+                                my_gen,
+                                catalog_gen,
+                                catalog_io_lock,
+                                catalog_store,
+                                on_msg_bg,
+                                "cloud catalog sync",
+                            )
+                            .await;
                         });
                     }
                     WorkerCommand::ClearCache => {
-                        if let Ok(mut guard) = ctx.catalog.write() {
-                            *guard = None;
-                        }
+                        let my_gen = ctx.catalog_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                        let catalog_gen = Arc::clone(&ctx.catalog_gen);
+                        let catalog_io_lock = Arc::clone(&ctx.catalog_io_lock);
                         let catalog_store = std::sync::Arc::clone(&ctx.catalog);
                         let on_msg_bg = std::sync::Arc::clone(&on_msg);
                         tokio::spawn(async move {
-                            let res = tokio::task::spawn_blocking(cloud::clear_cache)
-                                .await
-                                .unwrap_or_else(|e| Err(format!("Clear cache task failed: {e}")));
+                            let io_lock = Arc::clone(&catalog_io_lock);
+                            let res = tokio::task::spawn_blocking(move || {
+                                let _io = io_lock
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                cloud::clear_cache()
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Clear cache task failed: {e}")));
                             let ok = res.is_ok();
+                            if ok
+                                && catalog_gen.load(Ordering::SeqCst) == my_gen
+                                && let Ok(mut guard) = catalog_store.write()
+                            {
+                                *guard = None;
+                            }
                             on_msg_bg(AppMessage::CacheCleared(res));
-                            if ok {
-                                let seed = ProductCatalog::default();
-                                match tokio::task::spawn_blocking(move || cloud::sync_catalog(&seed))
-                                    .await
-                                {
-                                    Ok(Ok(updated)) => {
-                                        if let Ok(mut guard) = catalog_store.write() {
-                                            *guard = Some(updated.clone());
-                                        }
-                                        on_msg_bg(AppMessage::CatalogLoaded {
-                                            catalog: updated,
-                                            is_final: true,
-                                        });
-                                    }
-                                    Ok(Err(err)) => {
-                                        tracing::debug!(%err, "cloud catalog sync skipped after cache clear");
-                                        on_msg_bg(AppMessage::CatalogSyncFailed);
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(%err, "cloud catalog sync task failed after cache clear");
-                                        on_msg_bg(AppMessage::CatalogSyncFailed);
-                                    }
-                                }
+                            if ok && catalog_gen.load(Ordering::SeqCst) == my_gen {
+                                fetch_and_persist_catalog(
+                                    ProductCatalog::default(),
+                                    my_gen,
+                                    catalog_gen,
+                                    catalog_io_lock,
+                                    catalog_store,
+                                    on_msg_bg,
+                                    "cloud catalog sync after cache clear",
+                                )
+                                .await;
                             }
                         });
                     }
@@ -614,7 +626,13 @@ async fn run_worker_loop<F>(
                                     timers.clear_fit();
                                 }
                             }
-                            WorkerCommand::SetNoiseMode(_) | WorkerCommand::SetCommuteMode(_) => {
+                            WorkerCommand::SetNoiseMode(_)
+                            | WorkerCommand::SetCommuteMode(_)
+                            | WorkerCommand::SetLegacyAutoNoise { .. }
+                            | WorkerCommand::WriteConfig {
+                                config_id: config_id::SMART_DENOISE | config_id::AUTO_NOISE,
+                                ..
+                            } => {
                                 timers.pending_noise.clear();
                             }
                             WorkerCommand::SetEqPreset(_)
@@ -674,8 +692,9 @@ async fn run_worker_loop<F>(
                     && !active.audio_started
                 {
                     let container_id = ctx.connected_container_id;
+                    let token = audio::reserve_playback_token();
                     tokio::task::spawn_blocking(move || {
-                        if let Err(err_code) = audio::play_fit_test_cue(container_id) {
+                        if let Err(err_code) = audio::play_fit_test_cue(container_id, token) {
                             tracing::warn!(err_code, "fit test audio cue failed on fallback start");
                         }
                     });
@@ -746,6 +765,60 @@ async fn run_worker_loop<F>(
     }
 }
 
+async fn fetch_and_persist_catalog<F: Fn(AppMessage) + Send + Sync + 'static>(
+    seed: ProductCatalog,
+    my_gen: u64,
+    catalog_gen: Arc<AtomicU64>,
+    catalog_io_lock: Arc<std::sync::Mutex<()>>,
+    catalog_store: Arc<RwLock<Option<ProductCatalog>>>,
+    on_msg: Arc<F>,
+    context_label: &'static str,
+) {
+    match tokio::task::spawn_blocking(move || cloud::sync_catalog(&seed)).await {
+        Ok(Ok(updated)) => {
+            if catalog_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            let gen_for_save = Arc::clone(&catalog_gen);
+            let updated_for_save = updated.clone();
+            let persisted = tokio::task::spawn_blocking(move || {
+                let _io = catalog_io_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if gen_for_save.load(Ordering::SeqCst) != my_gen {
+                    return false;
+                }
+                cloud::save_cached_catalog(&updated_for_save);
+                true
+            })
+            .await
+            .unwrap_or(false);
+            if !persisted || catalog_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            if let Ok(mut guard) = catalog_store.write() {
+                *guard = Some(updated.clone());
+            }
+            on_msg(AppMessage::CatalogLoaded {
+                catalog: updated,
+                is_final: true,
+            });
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "{context_label} skipped");
+            if catalog_gen.load(Ordering::SeqCst) == my_gen {
+                on_msg(AppMessage::CatalogSyncFailed);
+            }
+        }
+        Err(err) => {
+            tracing::debug!(%err, "{context_label} task failed");
+            if catalog_gen.load(Ordering::SeqCst) == my_gen {
+                on_msg(AppMessage::CatalogSyncFailed);
+            }
+        }
+    }
+}
+
 fn dispatch_session_event<F: Fn(AppMessage)>(generation: u64, evt: SessionEvent, on_msg: &F) {
     match evt {
         SessionEvent::Connected { transport, info } => {
@@ -768,12 +841,25 @@ fn dispatch_session_event<F: Fn(AppMessage)>(generation: u64, evt: SessionEvent,
             on_msg(AppMessage::NoiseModeUpdated { generation, mode });
         }
         SessionEvent::ConfigNotified { config_id, value } => {
-            on_msg(AppMessage::ConfigUpdated {
-                generation,
-                config_id,
-                value,
-            });
+            if !value.is_empty() {
+                on_msg(AppMessage::ConfigUpdated {
+                    generation,
+                    config_id,
+                    value,
+                });
+            }
         }
+    }
+}
+
+fn sync_active_find_from_event(active_find_target: &mut Option<FindTarget>, evt: &SessionEvent) {
+    if let SessionEvent::ConfigNotified {
+        config_id: config_id::FIND_DEVICE,
+        value,
+    } = evt
+        && let Some(ringing) = parse_find_device(value)
+    {
+        *active_find_target = ringing;
     }
 }
 
@@ -782,10 +868,12 @@ fn dispatch_session_event<F: Fn(AppMessage)>(generation: u64, evt: SessionEvent,
 /// before subsequent `ConfigUpdated` / `RunInfoLoaded` messages.
 fn drain_session_events<F: Fn(AppMessage)>(
     generation: u64,
+    active_find_target: &mut Option<FindTarget>,
     evt_rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
     on_msg: &F,
 ) {
     while let Ok(evt) = evt_rx.try_recv() {
+        sync_active_find_from_event(active_find_target, &evt);
         dispatch_session_event(generation, evt, on_msg);
     }
 }
@@ -845,17 +933,20 @@ fn emit_read_result<F: Fn(AppMessage)>(
     on_msg: &F,
 ) {
     match res {
-        Ok(tlvs) if !tlvs.is_empty() => {
+        Ok(tlvs) => {
+            let mut emitted_any = false;
             for tlv in tlvs {
+                if tlv.value.is_empty() {
+                    continue;
+                }
+                emitted_any = true;
                 on_msg(AppMessage::ConfigUpdated {
                     generation,
                     config_id: tlv.config_id,
                     value: tlv.value,
                 });
             }
-        }
-        Ok(_) => {
-            if revert_on_miss {
+            if !emitted_any && revert_on_miss {
                 on_msg(AppMessage::ConfigRevert {
                     generation,
                     config_id: id,
@@ -874,27 +965,36 @@ fn emit_read_result<F: Fn(AppMessage)>(
     }
 }
 
-async fn read_run_info_and_emit<F: Fn(AppMessage)>(
-    session: &mut BudsSession,
+fn emit_run_info<F: Fn(AppMessage)>(
+    res: Result<buds_protocol::models::DeviceRunInfo, TransportError>,
     generation: u64,
     on_msg: &F,
 ) -> bool {
-    match session.read_run_info().await {
+    match res {
         Ok(run_info) => {
+            let wear_detection = run_info.wear_detection_enabled();
             on_msg(AppMessage::RunInfoLoaded {
                 generation,
-                wear_detection: run_info.wear_detection_enabled(),
+                wear_detection,
                 anc_mode: run_info.anc_status.and_then(NoiseMode::from_u8),
                 edr_address: run_info.edr_address,
                 ble_address: run_info.ble_address,
             });
-            true
+            wear_detection.is_some()
         }
         Err(err) => {
             tracing::debug!(%err, "run info read failed");
             false
         }
     }
+}
+
+async fn read_run_info_and_emit<F: Fn(AppMessage)>(
+    session: &mut BudsSession,
+    generation: u64,
+    on_msg: &F,
+) -> bool {
+    emit_run_info(session.read_run_info().await, generation, on_msg)
 }
 
 fn reset_event_channel(ctx: &mut WorkerCtx) {
@@ -928,7 +1028,8 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
     }
     if let Some(prev) = ctx.session.take() {
         prev.close_quiet().await;
-        drain_session_events(prev_gen, &mut ctx.evt_rx, on_msg);
+        let mut ignored_find = None;
+        drain_session_events(prev_gen, &mut ignored_find, &mut ctx.evt_rx, on_msg);
     }
     reset_event_channel(ctx);
     match BudsSession::connect_device(device, ctx.evt_tx.clone()).await {
@@ -937,8 +1038,20 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                 abort_stale_session(ctx, s).await;
                 return;
             }
-            drain_session_events(generation, &mut ctx.evt_rx, on_msg);
-            read_run_info_and_emit(&mut s, generation, on_msg).await;
+            drain_session_events(
+                generation,
+                &mut ctx.active_find_target,
+                &mut ctx.evt_rx,
+                on_msg,
+            );
+            let run_info_res = s.read_run_info().await;
+            drain_session_events(
+                generation,
+                &mut ctx.active_find_target,
+                &mut ctx.evt_rx,
+                on_msg,
+            );
+            emit_run_info(run_info_res, generation, on_msg);
             if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
                 abort_stale_session(ctx, s).await;
                 return;
@@ -1000,7 +1113,14 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                 if cloud_device.as_ref().and_then(|d| d.allows_config(id)) == Some(false) {
                     continue;
                 }
-                read_and_emit(&mut s, generation, id, on_msg).await;
+                let read_res = s.read_configs(&[id]).await;
+                drain_session_events(
+                    generation,
+                    &mut ctx.active_find_target,
+                    &mut ctx.evt_rx,
+                    on_msg,
+                );
+                emit_read_result(id, generation, read_res, false, on_msg);
             }
             if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
                 abort_stale_session(ctx, s).await;
@@ -1012,14 +1132,32 @@ async fn connect_and_probe<F: Fn(AppMessage)>(
                     .and_then(|d| d.allows_config(config_id::SPATIAL_AUDIO))
                     != Some(false)
             {
-                read_and_emit(&mut s, generation, config_id::SPATIAL_AUDIO, on_msg).await;
+                let read_res = s.read_configs(&[config_id::SPATIAL_AUDIO]).await;
+                drain_session_events(
+                    generation,
+                    &mut ctx.active_find_target,
+                    &mut ctx.evt_rx,
+                    on_msg,
+                );
+                emit_read_result(
+                    config_id::SPATIAL_AUDIO,
+                    generation,
+                    read_res,
+                    false,
+                    on_msg,
+                );
             }
             if ctx.latest_connect_gen.load(Ordering::SeqCst) > generation {
                 abort_stale_session(ctx, s).await;
                 return;
             }
+            drain_session_events(
+                generation,
+                &mut ctx.active_find_target,
+                &mut ctx.evt_rx,
+                on_msg,
+            );
             on_msg(AppMessage::InitialProbeCompleted { generation });
-            drain_session_events(generation, &mut ctx.evt_rx, on_msg);
             ctx.connected_container_id = device.container_id;
             ctx.session = Some(s);
         }
@@ -1084,11 +1222,11 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
             match tokio::task::spawn_blocking(|| {
                 let known_ids: Vec<String> =
                     crate::cloud::load_device_cache().into_keys().collect();
-                list_paired_devices(&known_ids)
+                list_paired_devices_scan(&known_ids)
             })
             .await
             {
-                Ok(Ok(list)) => on_msg(AppMessage::DevicesLoaded(list)),
+                Ok(Ok(scan)) => on_msg(AppMessage::DevicesLoaded(scan)),
                 Ok(Err(err)) => on_msg(AppMessage::RefreshDevicesFailed(err.to_string())),
                 Err(err) => on_msg(AppMessage::RefreshDevicesFailed(err.to_string())),
             }
@@ -1149,6 +1287,59 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                     .await;
             }
         }
+        WorkerCommand::SetLegacyAutoNoise {
+            enabled,
+            clear_peer,
+        } => {
+            if let Some(s) = ctx.session.as_mut() {
+                let peer_cleared = match clear_peer {
+                    Some(PeerClear::Config(peer_id)) => {
+                        s.write_verified_config(peer_id, vec![0]).await.is_ok()
+                    }
+                    Some(PeerClear::LegacyAutoNoise) | None => false,
+                };
+                let level = if enabled { 3 } else { 2 };
+                let write_res = s.set_noise_level(NoiseMode::Anc, level).await;
+                let read_res = s.read_configs(&[config_id::NOISE_LEVEL]).await;
+                let silently_rejected = write_res.is_ok()
+                    && enabled
+                    && read_res.as_ref().is_ok_and(|tlvs| {
+                        tlvs.iter().any(|tlv| {
+                            tlv.config_id == config_id::NOISE_LEVEL
+                                && parse_noise_level(&tlv.value).is_some_and(|(m, l)| {
+                                    m != NoiseMode::Anc || l.is_some_and(|lvl| lvl != 3)
+                                })
+                        })
+                    });
+                let failed = write_res.is_err() || silently_rejected;
+                if failed
+                    && peer_cleared
+                    && let Some(PeerClear::Config(peer_id)) = clear_peer
+                {
+                    let _ = s.write_verified_config(peer_id, vec![1]).await;
+                }
+                if let Err(err) = write_res {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: format_write_error(
+                            "update Adaptive noise cancellation",
+                            "put in both earphones and try again",
+                            &err,
+                        ),
+                    });
+                } else if silently_rejected {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: "Couldn't enable Adaptive noise cancellation — put in both earphones and try again."
+                            .to_string(),
+                    });
+                }
+                if let Some(PeerClear::Config(peer_id)) = clear_peer {
+                    read_and_emit_after_write(s, r#gen, peer_id, failed, on_msg).await;
+                }
+                emit_read_result(config_id::NOISE_LEVEL, r#gen, read_res, failed, on_msg);
+            }
+        }
         WorkerCommand::SetWearDetection(enabled) => {
             if let Some(s) = ctx.session.as_mut() {
                 let write_failed = if let Err(err) = s.set_wear_detection(enabled).await {
@@ -1189,11 +1380,10 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                 let write_res = s.write_verified_config(config_id, value.clone()).await;
                 let read_res = s.read_configs(&[config_id]).await;
                 let silently_rejected = write_res.is_ok()
-                    && value.first().copied() == Some(1)
+                    && value.as_slice() == [1]
                     && read_res.as_ref().is_ok_and(|tlvs| {
-                        tlvs.iter().any(|tlv| {
-                            tlv.config_id == config_id && tlv.value.first().copied() == Some(0)
-                        })
+                        tlvs.iter()
+                            .any(|tlv| tlv.config_id == config_id && tlv.value.as_slice() == [0])
                     });
                 if (write_res.is_err() || silently_rejected) && peer_cleared {
                     match clear_peer {
@@ -1206,31 +1396,31 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                         None => {}
                     }
                 }
-                let write_failed = write_res.is_err();
+                let failed = write_res.is_err() || silently_rejected;
                 if let Err(err) = write_res {
                     let message = format_config_write_error(config_id, &err);
                     on_msg(AppMessage::ErrorOccurred {
                         generation: r#gen,
                         message,
                     });
+                } else if silently_rejected {
+                    on_msg(AppMessage::ErrorOccurred {
+                        generation: r#gen,
+                        message: "Couldn't apply setting — check that both earphones are worn and try again."
+                            .to_string(),
+                    });
                 }
                 match clear_peer {
                     Some(PeerClear::Config(peer_id)) => {
-                        read_and_emit_after_write(s, r#gen, peer_id, write_failed, on_msg).await;
+                        read_and_emit_after_write(s, r#gen, peer_id, failed, on_msg).await;
                     }
                     Some(PeerClear::LegacyAutoNoise) => {
-                        read_and_emit_after_write(
-                            s,
-                            r#gen,
-                            config_id::NOISE_LEVEL,
-                            write_failed,
-                            on_msg,
-                        )
-                        .await;
+                        read_and_emit_after_write(s, r#gen, config_id::NOISE_LEVEL, failed, on_msg)
+                            .await;
                     }
                     None => {}
                 }
-                emit_read_result(config_id, r#gen, read_res, write_failed, on_msg);
+                emit_read_result(config_id, r#gen, read_res, failed, on_msg);
             }
         }
         WorkerCommand::SetVoiceDetection(mode) => {
@@ -1455,7 +1645,10 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
             let mut actual_vs: Option<bool> = None;
             if let Ok(tlvs) = s.read_configs(&[config_id::VIRTUAL_SURROUND]).await {
                 for tlv in tlvs {
-                    if tlv.config_id == config_id::VIRTUAL_SURROUND && !tlv.value.is_empty() {
+                    if tlv.value.is_empty() {
+                        continue;
+                    }
+                    if tlv.config_id == config_id::VIRTUAL_SURROUND {
                         actual_vs = Some(tlv.value[0] != 0);
                     }
                     on_msg(AppMessage::ConfigUpdated {
@@ -1581,6 +1774,9 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
     {
         let mut blocked = false;
         for tlv in tlvs {
+            if tlv.value.is_empty() {
+                continue;
+            }
             if tlv.config_id == config_id::BLUETOOTH_INFO
                 && parse_bluetooth_info_96k_blocked(&tlv.value)
             {
@@ -1623,9 +1819,11 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
     for &read_id in read_ids {
         if let Ok(tlvs) = s.read_configs(&[read_id]).await {
             for tlv in tlvs {
-                if (tlv.config_id == config_id::SPATIAL_AUDIO_CONFIG
-                    || tlv.config_id == config_id::SPATIAL_AUDIO)
-                    && !tlv.value.is_empty()
+                if tlv.value.is_empty() {
+                    continue;
+                }
+                if tlv.config_id == config_id::SPATIAL_AUDIO_CONFIG
+                    || tlv.config_id == config_id::SPATIAL_AUDIO
                 {
                     actual_spatial = Some(SpatialConfig::from_raw(tlv.value[0]));
                 }
@@ -1649,6 +1847,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
 
     // Keep 0x0036 (Scene rendering) in sync with Spatial audio: on multi-scene buds like
     // Redmi Buds 8 Pro (P76), 0x1D alone with 0x36=[00] can leave spatial DSP inactive.
+    let mut scene_write_err: Option<TransportError> = None;
     if write_res.is_ok() && s.is_config_verified(config_id::SCENE_RENDERING) {
         let target = match desired_scene {
             SpatialSceneSync::Activate(scene)
@@ -1659,10 +1858,12 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             SpatialSceneSync::Unchanged | SpatialSceneSync::Activate(_) => None,
             SpatialSceneSync::Clear => Some(None),
         };
-        if let Some(scene_val) = target {
-            let _ = s
+        if let Some(scene_val) = target
+            && let Err(err) = s
                 .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(scene_val))
-                .await;
+                .await
+        {
+            scene_write_err = Some(err);
         }
     }
     if s.is_config_verified(config_id::SCENE_RENDERING) {
@@ -1670,7 +1871,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             s,
             generation,
             config_id::SCENE_RENDERING,
-            write_res.is_err(),
+            write_res.is_err() || scene_write_err.is_some(),
             on_msg,
         )
         .await;
@@ -1709,6 +1910,15 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             generation,
             message: "Dimensional audio isn't supported by this encoding format".to_string(),
         });
+    } else if let Some(err) = scene_write_err {
+        on_msg(AppMessage::ErrorOccurred {
+            generation,
+            message: format_write_error(
+                "update Scene rendering",
+                "turn on Spatial audio first",
+                &err,
+            ),
+        });
     }
 }
 
@@ -1725,6 +1935,11 @@ async fn apply_find_device<F: Fn(AppMessage)>(
             && s.set_find_device(false, prev).await.is_ok()
         {
             ctx.active_find_target = None;
+            on_msg(AppMessage::ConfigUpdated {
+                generation,
+                config_id: config_id::FIND_DEVICE,
+                value: vec![0, prev as u8],
+            });
         }
         let (ringing, t) = match target {
             Some(t) => (true, t),
@@ -1882,8 +2097,9 @@ async fn handle_fit_notify<F: Fn(AppMessage)>(
             fit_audio_fallback.clear();
             if !active.audio_started {
                 let container_id = ctx.connected_container_id;
+                let token = audio::reserve_playback_token();
                 tokio::task::spawn_blocking(move || {
-                    if let Err(err_code) = audio::play_fit_test_cue(container_id) {
+                    if let Err(err_code) = audio::play_fit_test_cue(container_id, token) {
                         tracing::warn!(err_code, "fit test audio cue failed while starting");
                     }
                 });
@@ -2098,5 +2314,42 @@ mod tests {
         slot.schedule(3);
         slot.clear();
         assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn emit_read_result_ignores_empty_tlvs_and_reverts_on_miss() {
+        let msgs = std::sync::Mutex::new(Vec::new());
+        emit_read_result(
+            config_id::LOW_LATENCY,
+            7,
+            Ok(vec![buds_protocol::tlv::DeviceConfigTlv::new(
+                config_id::LOW_LATENCY,
+                Vec::new(),
+            )]),
+            true,
+            &|m| msgs.lock().unwrap().push(m),
+        );
+        let collected = msgs.into_inner().unwrap();
+        assert_eq!(collected.len(), 1);
+        assert!(matches!(
+            collected[0],
+            AppMessage::ConfigRevert {
+                generation: 7,
+                config_id: config_id::LOW_LATENCY,
+            }
+        ));
+    }
+
+    #[test]
+    fn sync_active_find_clears_target_on_unsolicited_stop() {
+        let mut active = Some(FindTarget::Left);
+        sync_active_find_from_event(
+            &mut active,
+            &SessionEvent::ConfigNotified {
+                config_id: config_id::FIND_DEVICE,
+                value: vec![0x00, 0x01],
+            },
+        );
+        assert_eq!(active, None);
     }
 }

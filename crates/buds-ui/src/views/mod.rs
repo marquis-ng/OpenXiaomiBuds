@@ -35,7 +35,7 @@ use buds_protocol::models::{
     NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
     WearStatus,
 };
-use buds_transport::PairedDevice;
+use buds_transport::{PairedDevice, PairedDeviceScan};
 use windows_reactor::{
     Border, Brush, Button, ButtonStyle, Component, ComponentContext, ComponentTimer, ContentDialog,
     ContentDialogButton, ContentDialogExt, ContentDialogResult, CornerRadius, EncodedImage,
@@ -594,7 +594,7 @@ impl BudsDashboard {
             tray.set_background_enabled(bg_needed);
             let editing_shortcut =
                 matches!(self.state.pending_dialog, Some(ConfirmDialog::EditShortcut));
-            tray.set_hotkey(if editing_shortcut {
+            tray.set_hotkey(if editing_shortcut || self.hotkey_reg_failed {
                 None
             } else {
                 self.state.prefs.active_noise_shortcut()
@@ -809,6 +809,14 @@ impl BudsDashboard {
         }
         if let Some(url) = self.state.refresh_cloud_device() {
             self.send_worker(WorkerCommand::FetchDeviceImage { url });
+        }
+        if self.state.uses_legacy_adaptive_anc()
+            && self
+                .state
+                .verified_configs
+                .contains(&config_id::NOISE_LEVEL)
+        {
+            self.state.auto_noise = self.state.anc_level == 3;
         }
         if (self.state.device_name.trim().is_empty() || self.state.device_name == "Xiaomi Earbuds")
             && let Some(name) = self
@@ -1042,6 +1050,15 @@ impl BudsDashboard {
             AppMessage::HotkeyRegistrationFailed => {
                 self.hotkey_reg_failed = true;
                 self.sync_tray_background();
+                if !self.state.prefs.low_battery_notifications
+                    && (self.in_background || self.start_minimized)
+                {
+                    self.start_minimized = false;
+                    self.enter_foreground();
+                    if let Some(tray) = &self.tray {
+                        (tray.show_window_callback())();
+                    }
+                }
                 let label = self
                     .state
                     .prefs
@@ -1073,6 +1090,13 @@ impl BudsDashboard {
                 self.state.cloud_device = None;
                 self.state.device_image_url = None;
                 self.state.device_image = DeviceImageState::Loading;
+                if !self.state.is_connected() {
+                    self.state.vid_pid = None;
+                    self.state.color_type = None;
+                    self.state.firmware_left = None;
+                    self.state.firmware_right = None;
+                    self.state.serial_number = None;
+                }
                 self.show_banner(ctx, BannerSeverity::Info, "Cached product data cleared.");
             }
             AppMessage::CacheCleared(Err(err)) => {
@@ -1197,18 +1221,12 @@ impl BudsDashboard {
                 if is_legacy_auto_noise {
                     // APK `NoiseReductionVM.isAutoNoiseForOldStyle()` toggles Adaptive ANC via
                     // `0x0B` level `3` (on) / `2` (off) instead of `0x0025`.
-                    if let Some(PeerClear::Config(peer_id)) = clear_peer {
-                        self.send_worker(WorkerCommand::WriteConfig {
-                            config_id: peer_id,
-                            value: vec![0],
-                            clear_peer: None,
-                        });
-                    }
                     let level = if enabled { 3 } else { 2 };
                     self.state.set_noise_level_for_mode(NoiseMode::Anc, level);
-                    self.send_worker(WorkerCommand::SetNoiseLevel {
-                        mode: NoiseMode::Anc,
-                        level,
+                    self.last_noise_drag = None;
+                    self.send_worker(WorkerCommand::SetLegacyAutoNoise {
+                        enabled,
+                        clear_peer,
                     });
                 } else {
                     self.send_worker(WorkerCommand::WriteConfig {
@@ -1721,7 +1739,8 @@ impl BudsDashboard {
         }
     }
 
-    fn on_devices_loaded(&mut self, mut list: Vec<PairedDevice>) {
+    fn on_devices_loaded(&mut self, scan: PairedDeviceScan) {
+        let mut list = merge_partial_device_scan(&self.state.paired_devices, scan);
         self.apply_pending_os_conn_updates(&mut list);
         self.state.paired_devices = list;
         let still_exists = self
@@ -1763,21 +1782,29 @@ impl BudsDashboard {
             return;
         }
 
-        if let Some(mac) = self.pending_os_connect_mac.take()
-            && !self.state.is_connected()
-            && !self.state.is_connecting()
-            && let Some(target) = self
-                .state
-                .paired_devices
-                .iter()
-                .find(|d| d.edr_address == Some(mac) || d.ble_address == Some(mac))
-                .cloned()
-        {
-            self.state.auto_connect_attempted = true;
-            self.auto_connect_backoff_secs = 0;
-            self.last_auto_connect_at = Some(Instant::now());
-            self.connect_device(target);
-            return;
+        if let Some(mac) = self.pending_os_connect_mac {
+            if !self.state.is_connected() && !self.state.is_connecting() {
+                if let Some(target) = self
+                    .state
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.edr_address == Some(mac) || d.ble_address == Some(mac))
+                    .cloned()
+                {
+                    self.pending_os_connect_mac = None;
+                    self.state.auto_connect_attempted = true;
+                    self.auto_connect_backoff_secs = 0;
+                    self.last_auto_connect_at = Some(Instant::now());
+                    self.connect_device(target);
+                    return;
+                }
+                if self.refresh_in_flight > 0 {
+                    // Wait for the newer refresh triggered by the OS connection event instead of
+                    // falling through to auto-connect the previously selected device.
+                    return;
+                }
+            }
+            self.pending_os_connect_mac = None;
         }
 
         if !self.state.auto_connect_attempted && self.state.show_retry_controls() {
@@ -1822,11 +1849,12 @@ impl BudsDashboard {
             {
                 self.state.device_image = DeviceImageState::Unavailable;
             }
-            AppMessage::DevicesLoaded(list) => self.on_devices_loaded(list),
+            AppMessage::DevicesLoaded(scan) => self.on_devices_loaded(scan),
             AppMessage::RefreshDevicesFailed(err) => {
                 self.refresh_in_flight = self.refresh_in_flight.saturating_sub(1);
                 if self.refresh_in_flight == 0 {
                     self.pending_os_conn_updates.clear();
+                    self.pending_os_connect_mac = None;
                 }
                 self.show_banner(
                     ctx,
@@ -2050,12 +2078,17 @@ impl BudsDashboard {
                 edr_address,
                 ble_address,
             } if generation == current_gen => {
-                self.state.wear_detection_supported = wear_detection.is_some();
                 if let Some(wear) = wear_detection {
+                    self.state.wear_detection_supported = true;
                     self.state.wear_detection = wear;
+                } else if !self.state.initial_probe_done {
+                    self.state.wear_detection_supported = false;
                 }
                 if let Some(mode) = anc_mode {
                     self.state.noise_mode = mode;
+                    if self.state.confirmed_noise_mode.is_none() {
+                        self.state.confirmed_noise_mode = Some(mode);
+                    }
                     if self.pending_hotkey_cycles > 0 && self.can_switch_noise_mode() {
                         let steps = std::mem::take(&mut self.pending_hotkey_cycles);
                         self.apply_noise_cycle_steps(steps, ctx);
@@ -2073,6 +2106,7 @@ impl BudsDashboard {
                     self.state.commute_mode = CommuteMode::Off;
                 }
                 self.state.noise_mode = mode;
+                self.state.confirmed_noise_mode = Some(mode);
             }
             AppMessage::ConnectUnreachable { generation } if generation == current_gen => {
                 self.state.session_generation = self.state.session_generation.wrapping_add(1);
@@ -2100,7 +2134,20 @@ impl BudsDashboard {
                 self.last_noise_drag = None;
                 self.last_eq_drag = None;
                 self.last_notif_vol_drag = None;
+                let prev_transport = match self.state.status {
+                    ConnectionStatus::Connected(t) => Some(t),
+                    _ => None,
+                };
                 self.state.status = ConnectionStatus::Disconnected;
+                if let (Some(transport), Some(sel_id)) =
+                    (prev_transport, self.state.selected_device_id.as_deref())
+                {
+                    for dev in &mut self.state.paired_devices {
+                        if dev.id == sel_id {
+                            dev.set_endpoint_connected(transport, false);
+                        }
+                    }
+                }
                 self.last_auto_connect_at = Some(Instant::now());
                 self.auto_connect_backoff_secs = self
                     .auto_connect_backoff_secs
@@ -2126,8 +2173,11 @@ impl BudsDashboard {
                 config_id: id,
                 value,
             } if generation == current_gen => {
+                if value.is_empty() {
+                    return;
+                }
                 self.state.verified_configs.insert(id);
-                self.state.confirmed_configs.insert(id, value.clone());
+                record_confirmed_config(&mut self.state, id, &value);
                 let dragging_noise = self
                     .last_noise_drag
                     .is_some_and(|t| t.elapsed() < SLIDER_DRAG_SUPPRESS_WINDOW);
@@ -2175,8 +2225,7 @@ impl BudsDashboard {
                 generation,
                 config_id: id,
             } if generation == current_gen => {
-                if let Some(prev) = self.state.confirmed_configs.get(&id).cloned() {
-                    let _ = apply_config_update(&mut self.state, id, &prev, false, false, false);
+                if revert_confirmed_config(&mut self.state, id) {
                     self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
                     self.state.slider_revert_gen = self.state.slider_revert_gen.wrapping_add(1);
                 }
@@ -2711,6 +2760,178 @@ impl Component for BudsDashboard {
     }
 }
 
+/// Preserves dual-mode metadata and single-transport entries from `prev` when a paired-device scan
+/// partially fails (e.g., BLE enumeration times out while Classic succeeds, or vice versa).
+fn merge_partial_device_scan(prev: &[PairedDevice], scan: PairedDeviceScan) -> Vec<PairedDevice> {
+    if scan.ble_ok && scan.classic_ok {
+        return scan.devices;
+    }
+    let mut merged = scan.devices;
+    for old in prev {
+        let existing = merged.iter_mut().find(|d| {
+            d.id == old.id
+                || (old.container_id.is_some() && d.container_id == old.container_id)
+                || (old.ble_address.is_some()
+                    && (d.ble_address == old.ble_address || d.edr_address == old.ble_address))
+                || (old.edr_address.is_some()
+                    && (d.edr_address == old.edr_address || d.ble_address == old.edr_address))
+        });
+        if let Some(d) = existing {
+            if !scan.ble_ok {
+                if d.ble_id.is_none()
+                    && let Some(ref ble_id) = old.ble_id
+                {
+                    d.ble_id = Some(ble_id.clone());
+                    d.id.clone_from(&old.id);
+                }
+                if d.ble_address.is_none() {
+                    d.ble_address = old.ble_address;
+                }
+                d.ble_connected |= old.ble_connected;
+            }
+            if !scan.classic_ok {
+                if d.edr_address.is_none() {
+                    d.edr_address = old.edr_address;
+                }
+                d.edr_connected |= old.edr_connected;
+            }
+            if d.container_id.is_none() {
+                d.container_id = old.container_id;
+            }
+            d.is_connected = d.ble_connected || d.edr_connected;
+        } else if (!scan.ble_ok && old.ble_id.is_some())
+            || (!scan.classic_ok && old.edr_address.is_some())
+        {
+            let mut preserved = old.clone();
+            if scan.classic_ok {
+                preserved.edr_address = None;
+                preserved.edr_connected = false;
+            }
+            if scan.ble_ok {
+                preserved.ble_id = None;
+                preserved.ble_address = None;
+                preserved.ble_connected = false;
+            }
+            preserved.is_connected = preserved.ble_connected || preserved.edr_connected;
+            merged.push(preserved);
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.is_connected
+            .cmp(&a.is_connected)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged
+}
+
+fn canonical_confirmed_key(id: u16) -> u16 {
+    if id == config_id::SPATIAL_AUDIO {
+        config_id::SPATIAL_AUDIO_CONFIG
+    } else {
+        id
+    }
+}
+
+fn record_confirmed_config(state: &mut AppState, id: u16, val: &[u8]) {
+    if val.is_empty() {
+        return;
+    }
+    match id {
+        config_id::GESTURE_REMAP => {
+            for entry in parse_gestures(val) {
+                if let Some(existing) = state
+                    .confirmed_gestures
+                    .iter_mut()
+                    .find(|e| e.gesture == entry.gesture)
+                {
+                    existing.merge_from(entry);
+                } else {
+                    state.confirmed_gestures.push(entry);
+                }
+            }
+        }
+        config_id::GESTURE_NOISE_CYCLE => {
+            if let Some((left, right)) = parse_gesture_noise_cycle(val) {
+                if let Some(l) = left {
+                    state.confirmed_noise_cycle_left = Some(l);
+                }
+                if let Some(r) = right {
+                    state.confirmed_noise_cycle_right = Some(r);
+                }
+            }
+        }
+        config_id::NOISE_LEVEL => {
+            if let Some((mode, level)) = parse_noise_level(val) {
+                state.confirmed_noise_mode = Some(mode);
+                if let Some(lvl) = level {
+                    match mode {
+                        NoiseMode::Anc => state.confirmed_anc_level = Some(lvl),
+                        NoiseMode::Transparency => state.confirmed_transparency_level = Some(lvl),
+                        NoiseMode::Off => {}
+                    }
+                }
+            }
+        }
+        _ => {
+            state
+                .confirmed_configs
+                .insert(canonical_confirmed_key(id), val.to_vec());
+        }
+    }
+}
+
+fn revert_confirmed_config(state: &mut AppState, id: u16) -> bool {
+    match id {
+        config_id::GESTURE_REMAP => {
+            if state.confirmed_gestures.is_empty() {
+                return false;
+            }
+            state.gestures.clone_from(&state.confirmed_gestures);
+            true
+        }
+        config_id::GESTURE_NOISE_CYCLE => {
+            if state.confirmed_noise_cycle_left.is_none()
+                && state.confirmed_noise_cycle_right.is_none()
+            {
+                return false;
+            }
+            state.noise_cycle_left = state.confirmed_noise_cycle_left;
+            state.noise_cycle_right = state.confirmed_noise_cycle_right;
+            true
+        }
+        config_id::NOISE_LEVEL => {
+            let Some(mode) = state.confirmed_noise_mode else {
+                return false;
+            };
+            state.noise_mode = mode;
+            if let Some(anc) = state.confirmed_anc_level {
+                state.anc_level = anc;
+            }
+            if let Some(trans) = state.confirmed_transparency_level {
+                state.transparency_level = trans;
+            }
+            if state.uses_legacy_adaptive_anc() {
+                state.auto_noise = state.anc_level == 3;
+            }
+            true
+        }
+        _ => {
+            let key = canonical_confirmed_key(id);
+            if let Some(prev) = state.confirmed_configs.get(&key).cloned() {
+                let _ = apply_config_update(state, key, &prev, false, false, false);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_config_update(
     state: &mut AppState,
@@ -3013,5 +3234,98 @@ mod tests {
             false,
         );
         assert_eq!(st.device_name, "Confirmed Name");
+    }
+
+    #[test]
+    fn merge_partial_device_scan_preserves_missing_transport_fields() {
+        let prev = vec![PairedDevice {
+            id: "ble-1".into(),
+            name: "Redmi Buds 8 Pro".into(),
+            ble_id: Some("ble-1".into()),
+            ble_address: Some(0x1122_3344_5566),
+            edr_address: Some(0xAABB_CCDD_EEFF),
+            container_id: Some(0xDEAD_BEEF),
+            ble_connected: true,
+            edr_connected: true,
+            is_connected: true,
+        }];
+
+        // Classic succeeds while BLE transiently fails.
+        let merged = merge_partial_device_scan(
+            &prev,
+            PairedDeviceScan {
+                devices: vec![PairedDevice {
+                    id: "edr-1".into(),
+                    name: "Redmi Buds 8 Pro".into(),
+                    ble_id: None,
+                    ble_address: None,
+                    edr_address: Some(0xAABB_CCDD_EEFF),
+                    container_id: Some(0xDEAD_BEEF),
+                    ble_connected: false,
+                    edr_connected: true,
+                    is_connected: true,
+                }],
+                ble_ok: false,
+                classic_ok: true,
+            },
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "ble-1");
+        assert_eq!(merged[0].ble_id.as_deref(), Some("ble-1"));
+        assert_eq!(merged[0].ble_address, Some(0x1122_3344_5566));
+        assert_eq!(merged[0].edr_address, Some(0xAABB_CCDD_EEFF));
+        assert!(merged[0].ble_connected);
+        assert!(merged[0].edr_connected);
+    }
+
+    #[test]
+    fn confirmed_config_merges_partial_tlvs_and_unifies_spatial_keys() {
+        let mut st = AppState::default();
+
+        // 1. Partial GESTURE_REMAP: initial left+right, then partial left-only update.
+        let full_gestures = [0x01, 0x02, 0x03]; // DoubleTap: L=2, R=3
+        record_confirmed_config(&mut st, config_id::GESTURE_REMAP, &full_gestures);
+        let _ = apply_config_update(
+            &mut st,
+            config_id::GESTURE_REMAP,
+            &full_gestures,
+            false,
+            false,
+            false,
+        );
+        let partial_left = [0x01, 0x04, 0xFF]; // DoubleTap: L=4, R=unchanged
+        record_confirmed_config(&mut st, config_id::GESTURE_REMAP, &partial_left);
+        // Simulate optimistic failure on Right ear, then revert:
+        st.gestures[0].set_action(GestureSide::Right, GestureActionValue::from_u8(9));
+        assert!(revert_confirmed_config(&mut st, config_id::GESTURE_REMAP));
+        assert_eq!(
+            st.gestures[0]
+                .action_for(GestureSide::Left)
+                .map(GestureActionValue::as_u8),
+            Some(4)
+        );
+        assert_eq!(
+            st.gestures[0]
+                .action_for(GestureSide::Right)
+                .map(GestureActionValue::as_u8),
+            Some(3)
+        );
+
+        // 2. Partial NOISE_LEVEL: 2-byte [Anc, 2], then 1-byte [Anc] must preserve level 2.
+        record_confirmed_config(&mut st, config_id::NOISE_LEVEL, &[0x01, 0x02]);
+        record_confirmed_config(&mut st, config_id::NOISE_LEVEL, &[0x01]);
+        st.anc_level = 0;
+        assert!(revert_confirmed_config(&mut st, config_id::NOISE_LEVEL));
+        assert_eq!(st.noise_mode, NoiseMode::Anc);
+        assert_eq!(st.anc_level, 2);
+
+        // 3. Spatial 0x001D / 0x001E share the same confirmed slot.
+        record_confirmed_config(&mut st, config_id::SPATIAL_AUDIO, &[0x09]);
+        st.spatial = SpatialConfig::from_raw(0x00);
+        assert!(revert_confirmed_config(
+            &mut st,
+            config_id::SPATIAL_AUDIO_CONFIG
+        ));
+        assert_eq!(st.spatial.raw, 0x09);
     }
 }
