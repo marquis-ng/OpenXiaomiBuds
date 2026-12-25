@@ -375,13 +375,6 @@ impl BudsSession {
             events_tx: staged_tx,
         };
 
-        let target_info = match session.read_target_info().await {
-            Ok(info) => info,
-            Err(err) => {
-                session.close_quiet().await;
-                return Err(err);
-            }
-        };
         for frame in initial_frames {
             if frame.is_command()
                 && let Err(err) = session.handle_unsolicited(&frame)
@@ -390,11 +383,28 @@ impl BudsSession {
                 return Err(err);
             }
         }
+        let mut pre_target_events = Vec::new();
+        while let Ok(evt) = staged_rx.try_recv() {
+            pre_target_events.push(evt);
+        }
+        let target_info = match session.read_target_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                session.close_quiet().await;
+                return Err(err);
+            }
+        };
         session.events_tx = events_tx;
         let _ = session.events_tx.send(SessionEvent::Connected {
             transport: TransportKind::BleGatt,
             info: target_info.clone(),
         });
+        for evt in pre_target_events {
+            if target_info.battery.is_some() && matches!(evt, SessionEvent::BatteryUpdated(_)) {
+                continue;
+            }
+            let _ = session.events_tx.send(evt);
+        }
         while let Ok(evt) = staged_rx.try_recv() {
             let _ = session.events_tx.send(evt);
         }
@@ -628,13 +638,6 @@ impl BudsSession {
             events_tx: staged_tx,
         };
 
-        let target_info = match session.read_target_info().await {
-            Ok(info) => info,
-            Err(err) => {
-                session.close_quiet().await;
-                return Err(err);
-            }
-        };
         for frame in trailing_frames {
             if frame.is_command()
                 && let Err(err) = session.handle_unsolicited(&frame)
@@ -643,11 +646,28 @@ impl BudsSession {
                 return Err(err);
             }
         }
+        let mut pre_target_events = Vec::new();
+        while let Ok(evt) = staged_rx.try_recv() {
+            pre_target_events.push(evt);
+        }
+        let target_info = match session.read_target_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                session.close_quiet().await;
+                return Err(err);
+            }
+        };
         session.events_tx = events_tx;
         let _ = session.events_tx.send(SessionEvent::Connected {
             transport: TransportKind::SppRfcomm,
             info: target_info.clone(),
         });
+        for evt in pre_target_events {
+            if target_info.battery.is_some() && matches!(evt, SessionEvent::BatteryUpdated(_)) {
+                continue;
+            }
+            let _ = session.events_tx.send(evt);
+        }
         while let Ok(evt) = staged_rx.try_recv() {
             let _ = session.events_tx.send(evt);
         }
@@ -1498,5 +1518,105 @@ mod tests {
             .unwrap();
         responder.await.unwrap();
         assert_eq!(resp.response_params(), &[0x42]);
+    }
+
+    #[tokio::test]
+    async fn ble_handshake_processes_coalesced_frame_before_target_info_and_skips_stale_battery() {
+        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_tx = rx_tx.clone();
+        let device_rand = [0x22u8; 16];
+
+        let link = SessionLink::Mock(MockLink::new(
+            Arc::clone(&written),
+            Arc::clone(&closed),
+            move |data, idx| {
+                match idx {
+                    0 => {
+                        let r1: [u8; 16] = data[1..17].try_into().unwrap();
+                        let mut combined = Vec::with_capacity(34);
+                        combined.push(0x01);
+                        combined.extend_from_slice(&auth_transform(&r1));
+                        combined.push(0x00);
+                        combined.extend_from_slice(&device_rand);
+                        let _ = peer_tx.send(combined);
+                    }
+                    1 => {
+                        assert_eq!(data, BLE_PASS_TOKEN);
+                    }
+                    2 => {
+                        // Final auth pass coalesced with unsolicited 0x0E (stale battery 50%, needs ACK)
+                        // and unsolicited 0xF4 (LOW_LATENCY = 1).
+                        let mut pkt = BLE_PASS_TOKEN.to_vec();
+                        let bat_tlv = ShortTlv::new(0x00, vec![50, 50, 50]).encode().unwrap();
+                        pkt.extend_from_slice(
+                            &RcspFrame::command(opcode::REPORT_DEVICE_STATUS, 3, &bat_tlv, true)
+                                .encode(),
+                        );
+                        let cfg_tlv = DeviceConfigTlv::new(config_id::LOW_LATENCY, vec![1])
+                            .encode()
+                            .unwrap();
+                        pkt.extend_from_slice(
+                            &RcspFrame::command(opcode::NOTIFY_DEVICE_CONFIG, 4, &cfg_tlv, false)
+                                .encode(),
+                        );
+                        let _ = peer_tx.send(pkt);
+                    }
+                    3 => {
+                        // Must be the ACK for coalesced 0x0E BEFORE GET_TARGET_INFO!
+                        let (frame, _) = RcspFrame::decode(data).unwrap();
+                        assert_eq!(frame.opcode, opcode::REPORT_DEVICE_STATUS);
+                        assert!(!frame.is_command());
+                    }
+                    4 => {
+                        // GET_TARGET_INFO with fresher battery (95%).
+                        let (frame, _) = RcspFrame::decode(data).unwrap();
+                        assert_eq!(frame.opcode, opcode::GET_TARGET_INFO);
+                        let seq = frame.command_sequence().unwrap();
+                        let mut params =
+                            ShortTlv::new(0x00, b"FreshBuds".to_vec()).encode().unwrap();
+                        params.extend_from_slice(
+                            &ShortTlv::new(0x07, vec![95, 95, 95]).encode().unwrap(),
+                        );
+                        let _ = peer_tx.send(rcsp_response(
+                            opcode::GET_TARGET_INFO,
+                            seq,
+                            0x00,
+                            &params,
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        ));
+
+        let (session, info) = BudsSession::finish_ble_handshake(link, rx, events_tx)
+            .await
+            .expect("handshake should succeed");
+        assert_eq!(info.battery.unwrap().left.percent, Some(95));
+
+        // Connected arrives first with fresher battery 95%; stale 50% BatteryUpdated is skipped;
+        // coalesced LOW_LATENCY ConfigNotified is still delivered.
+        assert!(matches!(
+            events_rx.try_recv().unwrap(),
+            SessionEvent::Connected { .. }
+        ));
+        assert!(matches!(
+            events_rx.try_recv().unwrap(),
+            SessionEvent::ConfigNotified {
+                config_id: config_id::LOW_LATENCY,
+                ..
+            }
+        ));
+        match events_rx.try_recv().unwrap() {
+            SessionEvent::BatteryUpdated(bat) => assert_eq!(bat.left.percent, Some(95)),
+            other => panic!("expected fresher BatteryUpdated(95%), got {other:?}"),
+        }
+        assert!(events_rx.try_recv().is_err());
+
+        session.close_quiet().await;
     }
 }

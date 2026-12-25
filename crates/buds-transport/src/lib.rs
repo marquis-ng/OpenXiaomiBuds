@@ -25,6 +25,16 @@ pub enum TransportKind {
     SppRfcomm,
 }
 
+/// Result of enumerating paired Windows Bluetooth devices across BLE and Classic BR/EDR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceScan {
+    pub devices: Vec<PairedDevice>,
+    /// `true` when paired BLE enumeration succeeded.
+    pub ble_ok: bool,
+    /// `true` when paired Classic BR/EDR enumeration succeeded.
+    pub classic_ok: bool,
+}
+
 /// Summary of a discovered or paired Windows Bluetooth device (BLE and/or Classic BR/EDR).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedDevice {

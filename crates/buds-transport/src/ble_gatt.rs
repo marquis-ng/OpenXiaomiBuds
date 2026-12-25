@@ -7,20 +7,26 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::{PairedDevice, TransportError};
+use crate::{PairedDevice, PairedDeviceScan, TransportError};
 
 /// Enumerates paired Windows Bluetooth devices across both BLE and Classic BR/EDR,
 /// strictly excluding non-earbud devices (mice, keyboards, controllers, phones, printers, etc.)
 /// via cached `AssociationEndpoint` properties and deduplicating dual-mode entries by
 /// `ContainerId` or MAC address.
+pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, TransportError> {
+    list_paired_devices_scan(known_ids).map(|scan| scan.devices)
+}
+
+/// Enumerates paired Windows Bluetooth devices across both BLE and Classic BR/EDR, returning
+/// per-transport success flags so callers can preserve cached dual-mode metadata on partial failure.
 #[cfg(not(windows))]
-pub fn list_paired_devices(_known_ids: &[String]) -> Result<Vec<PairedDevice>, TransportError> {
+pub fn list_paired_devices_scan(_known_ids: &[String]) -> Result<PairedDeviceScan, TransportError> {
     Err(TransportError::UnsupportedPlatform)
 }
 
 #[cfg(windows)]
 #[allow(clippy::too_many_lines)]
-pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, TransportError> {
+pub fn list_paired_devices_scan(known_ids: &[String]) -> Result<PairedDeviceScan, TransportError> {
     use std::time::Duration;
 
     use crate::winrt_async::await_op_with_timeout;
@@ -216,6 +222,9 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                 let name = String::from_utf16_lossy(&name_h);
                 let (meta, container_id) = extract_meta(&name, &info);
                 let edr_address = parse_mac_from_device_id(&id);
+                let valid_container = container_id.filter(|g| *g != GUID::zeroed());
+                let container_match = valid_container.is_some()
+                    && entries.iter().any(|(_, cid)| *cid == valid_container);
                 let known_match = known_ids.iter().any(|kid| kid == &id)
                     || edr_address.is_some_and(|mac| {
                         known_ids
@@ -223,7 +232,7 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
                             .any(|kid| parse_mac_from_device_id(kid) == Some(mac))
                     });
                 if !(is_xiaomi_earbud_candidate(&meta)
-                    || (known_match && passes_non_hid_filter(&meta)))
+                    || ((known_match || container_match) && passes_non_hid_filter(&meta)))
                 {
                     continue;
                 }
@@ -235,7 +244,6 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
 
                 // Merge with an existing BLE entry strictly by ContainerId or MAC address
                 // (never by name alone, so two pairs of the same model stay distinct).
-                let valid_container = container_id.filter(|g| *g != GUID::zeroed());
                 let matched = entries.iter_mut().find(|(d, cid)| {
                     (valid_container.is_some() && *cid == valid_container)
                         || (edr_address.is_some()
@@ -278,6 +286,8 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
         }
     }
 
+    let ble_ok = ble_err.is_none();
+    let classic_ok = classic_err.is_none();
     if let (Some(b_err), Some(c_err)) = (ble_err, classic_err) {
         return Err(TransportError::Platform(format!(
             "Bluetooth device enumeration failed (BLE: {b_err}; Classic: {c_err})"
@@ -295,7 +305,11 @@ pub fn list_paired_devices(known_ids: &[String]) -> Result<Vec<PairedDevice>, Tr
             })
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(devices)
+    Ok(PairedDeviceScan {
+        devices,
+        ble_ok,
+        classic_ok,
+    })
 }
 
 /// Active BLE GATT link to a device's `0000AF00` control service.
