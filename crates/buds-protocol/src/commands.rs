@@ -60,8 +60,6 @@ pub mod config_id {
     pub const COMMUTING_IMMERSE: u16 = 0x0067;
     /// Audio mode selector: `0x00` = Xiaomi dimensional audio, `0x01` = Dolby Audio.
     pub const DOLBY_AUDIO_SPATIAL_MODE: u16 = 0x0068;
-    /// Host Dolby support flag (P76 `0x2717 / 0x50E3|0x50E5` only; `[0x01]` / `[0x00]`, global RAM flag).
-    pub const DOLBY_AUDIO_IS_SUPPORTED: u16 = 0x0076;
     pub const DUAL_SYNC_STATUS: u16 = 0x007E;
     pub const NOTIFICATION_VOLUME: u16 = 0x00A1;
 }
@@ -139,7 +137,6 @@ pub const fn is_writable_config(config_id: u16) -> bool {
             | config_id::SMART_DENOISE
             | config_id::COMMUTING_IMMERSE
             | config_id::DOLBY_AUDIO_SPATIAL_MODE
-            | config_id::DOLBY_AUDIO_IS_SUPPORTED
             | config_id::NOTIFICATION_VOLUME
             | config_id::ENHANCED_SOUND
     )
@@ -306,6 +303,12 @@ pub fn encode_scene_value(scene: Option<SoundScene>) -> Vec<u8> {
         None => vec![0x00],
         Some(s) => vec![0x01, s as u8],
     }
+}
+
+/// Encodes `0x36` Scene rendering enable payload (`[01][mode]`, using `0xFF` when no scene is
+/// selected yet to match APK `DeviceConfigSceneRendering.paramsToValue()`).
+pub fn encode_scene_activate(scene: Option<SoundScene>) -> Vec<u8> {
+    vec![0x01, scene.map_or(0xFF, |s| s as u8)]
 }
 
 /// Encodes the raw `0x02` gesture remap payload (`[gesture][left|0xFF][right|0xFF]`).
@@ -907,6 +910,15 @@ mod tests {
         assert_eq!(parse_dual_sync_wear(&[0x00, 0x01]), Some(false));
         assert_eq!(parse_dual_sync_wear(&[0x01, 0x00]), None);
         assert_eq!(parse_dual_sync_wear(&[0x00]), None);
+    }
+
+    #[test]
+    fn encodes_scene_activate_with_ff_sentinel() {
+        assert_eq!(encode_scene_activate(None), vec![0x01, 0xFF]);
+        assert_eq!(
+            encode_scene_activate(Some(SoundScene::Music)),
+            vec![0x01, 0x02]
+        );
     }
 
     #[test]

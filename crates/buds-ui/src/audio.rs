@@ -461,7 +461,7 @@ mod imp {
                         thread,
                     }
                     .join_bounded(Duration::from_millis(500));
-                    return Err(0);
+                    return Ok(());
                 }
                 state.active = Some(PlaybackHandle {
                     stop,

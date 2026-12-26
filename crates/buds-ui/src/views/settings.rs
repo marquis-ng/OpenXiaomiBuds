@@ -161,7 +161,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                 .content(settings_icon_header(
                     glyphs::FIND_DEVICE,
                     "Find your earphones",
-                    "Play a sound to locate your earphones",
+                    "Play an alarm to help locate your earphones",
                     true,
                 )),
         )

@@ -32,8 +32,7 @@ use buds_protocol::commands::{
 };
 use buds_protocol::models::{
     BatterySnapshot, CommuteMode, EqBand, EqPreset, GestureActionValue, GestureSide, NoiseMode,
-    NotificationVolume, SoundScene, SpatialAudioMode, SpatialConfig, VoiceDetectionMode,
-    WearStatus,
+    NotificationVolume, SpatialAudioMode, SpatialConfig, VoiceDetectionMode, WearStatus,
 };
 use buds_transport::{PairedDevice, PairedDeviceScan};
 use windows_reactor::{
@@ -670,14 +669,22 @@ impl BudsDashboard {
         if steps == 0 || !self.can_switch_noise_mode() {
             return;
         }
-        let count = steps % 3;
+        let has_trans = self.state.supports_transparency();
+        let count = if has_trans { steps % 3 } else { steps % 2 };
         if count > 0 {
             let mut next = self.state.noise_mode;
             for _ in 0..count {
-                next = match next {
-                    NoiseMode::Anc => NoiseMode::Transparency,
-                    NoiseMode::Transparency => NoiseMode::Off,
-                    NoiseMode::Off => NoiseMode::Anc,
+                next = if has_trans {
+                    match next {
+                        NoiseMode::Anc => NoiseMode::Transparency,
+                        NoiseMode::Transparency => NoiseMode::Off,
+                        NoiseMode::Off => NoiseMode::Anc,
+                    }
+                } else {
+                    match next {
+                        NoiseMode::Anc => NoiseMode::Off,
+                        NoiseMode::Off | NoiseMode::Transparency => NoiseMode::Anc,
+                    }
                 };
             }
             if next != self.state.noise_mode {
@@ -920,7 +927,12 @@ impl BudsDashboard {
                     }
                     if matches!(
                         self.state.pending_dialog,
-                        Some(ConfirmDialog::RenameDevice | ConfirmDialog::FindEarphones(_))
+                        Some(
+                            ConfirmDialog::RenameDevice
+                                | ConfirmDialog::FindEarphones(_)
+                                | ConfirmDialog::PersonalizedAncNeedFitTest
+                                | ConfirmDialog::PersonalizedAncReuseOrRetest
+                        )
                     ) {
                         self.state.pending_dialog = None;
                         self.state.rename_draft.clear();
@@ -1119,7 +1131,10 @@ impl BudsDashboard {
             AppMessage::SelectDevice(id) => self.select_and_connect(&id),
             AppMessage::ConnectClicked => self.connect_selected_device(ctx),
             AppMessage::SetNoiseMode(mode) => {
-                if !self.can_switch_noise_mode() || mode == self.state.noise_mode {
+                if !self.can_switch_noise_mode()
+                    || mode == self.state.noise_mode
+                    || (mode == NoiseMode::Transparency && !self.state.supports_transparency())
+                {
                     return;
                 }
                 if let Some(warning) = self.state.wear_status.and_then(|w| {
@@ -1152,13 +1167,6 @@ impl BudsDashboard {
                 {
                     return;
                 }
-                if let Some(warning) = self.state.wear_status.and_then(|w| {
-                    noise_mode_wear_warning(mode, w, self.state.noise_wear_requirement())
-                }) {
-                    self.state.slider_revert_gen = self.state.slider_revert_gen.wrapping_add(1);
-                    self.show_banner(ctx, BannerSeverity::Warning, warning);
-                    return;
-                }
                 self.last_noise_drag = Some(Instant::now());
                 self.state.set_noise_level_for_mode(mode, level);
                 self.clear_banner();
@@ -1178,17 +1186,26 @@ impl BudsDashboard {
                 if !self.state.can_write_config(write_gate) {
                     return;
                 }
-                if is_legacy_auto_noise
-                    && let Some(warning) = self.state.wear_status.and_then(|w| {
-                        noise_mode_wear_warning(
-                            NoiseMode::Anc,
-                            w,
-                            self.state.noise_wear_requirement(),
-                        )
-                    })
+                // APK `NoiseReductionView`: turning Personalized ANC on shows a fit-test
+                // confirmation dialog when the device supports ear-canal fit testing (`3013`),
+                // keeping the switch OFF until confirmed.
+                if id == config_id::PERSONALIZED_ANC
+                    && enabled
+                    && self
+                        .state
+                        .cloud_device
+                        .as_ref()
+                        .is_some_and(|d| d.has_function(3013))
                 {
+                    if self.state.personalized_anc {
+                        return;
+                    }
                     self.state.toggle_revert_gen = self.state.toggle_revert_gen.wrapping_add(1);
-                    self.show_banner(ctx, BannerSeverity::Warning, warning);
+                    self.state.pending_dialog = Some(if self.state.ear_canal_detection_exist {
+                        ConfirmDialog::PersonalizedAncReuseOrRetest
+                    } else {
+                        ConfirmDialog::PersonalizedAncNeedFitTest
+                    });
                     return;
                 }
                 let Some(slot) = self.state.bool_config_mut(id) else {
@@ -1202,8 +1219,10 @@ impl BudsDashboard {
                     if enabled && id == config_id::SMART_DENOISE && self.state.auto_noise {
                         self.state.auto_noise = false;
                         if self.state.uses_legacy_adaptive_anc() {
-                            self.state.set_noise_level_for_mode(NoiseMode::Anc, 2);
-                            Some(PeerClear::LegacyAutoNoise)
+                            let off_level = self.state.legacy_adaptive_anc_off_level();
+                            self.state
+                                .set_noise_level_for_mode(NoiseMode::Anc, off_level);
+                            Some(PeerClear::LegacyAutoNoise { off_level })
                         } else {
                             self.state
                                 .can_write_config(config_id::AUTO_NOISE)
@@ -1219,13 +1238,15 @@ impl BudsDashboard {
                     };
                 self.clear_banner();
                 if is_legacy_auto_noise {
-                    // APK `NoiseReductionVM.isAutoNoiseForOldStyle()` toggles Adaptive ANC via
-                    // `0x0B` level `3` (on) / `2` (off) instead of `0x0025`.
-                    let level = if enabled { 3 } else { 2 };
+                    // APK `NoiseReductionVM.setAutoNoise()` toggles legacy Adaptive ANC via
+                    // `0x0B` level `3` (on) / `2` (for 1002) or `5` (off) instead of `0x0025`.
+                    let off_level = self.state.legacy_adaptive_anc_off_level();
+                    let level = if enabled { 3 } else { off_level };
                     self.state.set_noise_level_for_mode(NoiseMode::Anc, level);
                     self.last_noise_drag = None;
                     self.send_worker(WorkerCommand::SetLegacyAutoNoise {
                         enabled,
+                        off_level,
                         clear_peer,
                     });
                 } else {
@@ -1343,6 +1364,12 @@ impl BudsDashboard {
                     self.send_worker(WorkerCommand::SetFindDevice(None));
                     return;
                 }
+                // Match APK `FindDeviceFragment.onClickListener`: stop any currently ringing target
+                // immediately before running the wear check / warning dialog for the new target.
+                if self.state.find_ringing.is_some() {
+                    self.state.find_ringing = None;
+                    self.send_worker(WorkerCommand::SetFindDevice(None));
+                }
                 // Match FindDeviceFragment: only warn when the target earphone is worn (or wear status is unknown).
                 if self
                     .state
@@ -1416,6 +1443,15 @@ impl BudsDashboard {
                     self.sync_tray_background();
                     return;
                 }
+                if result == ContentDialogResult::Secondary
+                    && matches!(dialog, ConfirmDialog::PersonalizedAncReuseOrRetest)
+                {
+                    if self.state.is_connected() {
+                        self.state.active_tab = ActiveTab::Settings;
+                        save_ui_prefs(&self.state.ui_prefs());
+                    }
+                    return;
+                }
                 if result != ContentDialogResult::Primary {
                     if matches!(dialog, ConfirmDialog::RenameDevice) {
                         self.state.rename_draft.clear();
@@ -1438,6 +1474,21 @@ impl BudsDashboard {
                     }
                     ConfirmDialog::RenameDevice => {
                         self.submit_rename_device();
+                    }
+                    ConfirmDialog::PersonalizedAncNeedFitTest => {
+                        self.state.active_tab = ActiveTab::Settings;
+                        save_ui_prefs(&self.state.ui_prefs());
+                    }
+                    ConfirmDialog::PersonalizedAncReuseOrRetest => {
+                        if self.state.can_write_config(config_id::PERSONALIZED_ANC) {
+                            self.state.personalized_anc = true;
+                            self.clear_banner();
+                            self.send_worker(WorkerCommand::WriteConfig {
+                                config_id: config_id::PERSONALIZED_ANC,
+                                value: vec![1],
+                                clear_peer: None,
+                            });
+                        }
                     }
                     ConfirmDialog::EditShortcut => {}
                 }
@@ -1641,8 +1692,7 @@ impl BudsDashboard {
                         && self.state.can_write_config(config_id::SCENE_RENDERING)
                         && self.state.scene.is_none()
                     {
-                        self.state.scene = Some(SoundScene::Standard);
-                        SpatialSceneSync::Activate(SoundScene::Standard)
+                        SpatialSceneSync::Activate(None)
                     } else {
                         SpatialSceneSync::Unchanged
                     }
@@ -1662,7 +1712,6 @@ impl BudsDashboard {
                 if !self
                     .state
                     .can_write_config(config_id::DOLBY_AUDIO_SPATIAL_MODE)
-                    || !self.state.spatial.spatial_enabled()
                     || mode == self.state.spatial_audio_mode
                 {
                     return;
@@ -2580,6 +2629,8 @@ impl Component for BudsDashboard {
 
         let mut dialog = ContentDialog::new()
             .is_open(state.pending_dialog.is_some())
+            .secondary_button_text("")
+            .is_secondary_button_enabled(false)
             .close_button_text("Cancel")
             .on_closed(ctx.callback(AppMessage::DialogClosed));
         match state.pending_dialog {
@@ -2745,6 +2796,32 @@ impl Component for BudsDashboard {
                         ContentDialogButton::None
                     })
                     .content(StackPanel::new().spacing(10.0).children(body_items));
+            }
+            Some(ConfirmDialog::PersonalizedAncNeedFitTest) => {
+                dialog = dialog
+                    .title("Personalized noise cancellation")
+                    .primary_button_text("Start")
+                    .is_primary_button_enabled(true)
+                    .default_button(ContentDialogButton::Primary)
+                    .content(
+                        TextBlock::new()
+                            .text("Perform a fit test to be able to use this feature. Start now?")
+                            .text_wrapping(TextWrapping::WrapWholeWords),
+                    );
+            }
+            Some(ConfirmDialog::PersonalizedAncReuseOrRetest) => {
+                dialog = dialog
+                    .title("Existing fit test results")
+                    .primary_button_text("Continue")
+                    .is_primary_button_enabled(true)
+                    .secondary_button_text("Start over")
+                    .is_secondary_button_enabled(true)
+                    .default_button(ContentDialogButton::Primary)
+                    .content(
+                        TextBlock::new()
+                            .text("You've performed a fit test for personalized noise cancellation before. You can start over or continue using the existing results.")
+                            .text_wrapping(TextWrapping::WrapWholeWords),
+                    );
             }
             None => {
                 dialog = dialog
@@ -2997,6 +3074,9 @@ fn apply_config_update(
                 state.voice_detection = mode;
             }
         }
+        config_id::FIT_CAPABILITY if !val.is_empty() => {
+            state.ear_canal_detection_exist = val[0] != 0;
+        }
         config_id::WEAR_STATUS => {
             if let Some(wear) = parse_wear_status(val) {
                 state.wear_status = Some(wear);
@@ -3116,6 +3196,7 @@ fn apply_config_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buds_protocol::models::SoundScene;
 
     #[test]
     fn noise_mode_wear_warning_matrix() {
@@ -3185,6 +3266,18 @@ mod tests {
             None
         );
         assert!(st.low_latency);
+
+        // FIT_CAPABILITY (0x003E) updates ear_canal_detection_exist.
+        assert!(!st.ear_canal_detection_exist);
+        let _ = apply_config_update(
+            &mut st,
+            config_id::FIT_CAPABILITY,
+            &[0x01],
+            false,
+            false,
+            false,
+        );
+        assert!(st.ear_canal_detection_exist);
 
         // Commute turning off with cause == 0 emits an info notice.
         st.commute_mode = CommuteMode::Flight;

@@ -60,6 +60,8 @@ pub enum ConfirmDialog {
     ResetCustomEq,
     RenameDevice,
     EditShortcut,
+    PersonalizedAncNeedFitTest,
+    PersonalizedAncReuseOrRetest,
 }
 
 /// Persisted outer-window placement in physical screen pixels.
@@ -198,6 +200,7 @@ pub struct AppState {
     pub auto_noise: bool,
     pub adaptive_sense: bool,
     pub personalized_anc: bool,
+    pub ear_canal_detection_exist: bool,
     pub commute_mode: CommuteMode,
 
     // Audio
@@ -292,6 +295,7 @@ impl Default for AppState {
             auto_noise: false,
             adaptive_sense: false,
             personalized_anc: false,
+            ear_canal_detection_exist: false,
             commute_mode: CommuteMode::Off,
             eq_preset: EqPreset::Balanced,
             custom_eq: None,
@@ -396,6 +400,7 @@ impl AppState {
         self.auto_noise = false;
         self.adaptive_sense = false;
         self.personalized_anc = false;
+        self.ear_canal_detection_exist = false;
         self.commute_mode = CommuteMode::Off;
         self.eq_preset = EqPreset::Balanced;
         self.custom_eq = None;
@@ -621,11 +626,34 @@ impl AppState {
             })
     }
 
-    /// Returns `true` when Adaptive ANC uses legacy `0x0B` level `3`/`2` instead of `0x0025`.
+    /// Returns `true` when Adaptive ANC uses legacy `0x0B` level `3`/off-level instead of `0x0025`.
     pub fn uses_legacy_adaptive_anc(&self) -> bool {
         self.cloud_device
             .as_ref()
             .is_some_and(CloudDeviceInfo::uses_legacy_adaptive_anc)
+    }
+
+    /// Wire level sent on `0x0B` when turning legacy Adaptive ANC off (`2` for `1002`, else `5`).
+    pub fn legacy_adaptive_anc_off_level(&self) -> u8 {
+        self.cloud_device
+            .as_ref()
+            .map_or(2, CloudDeviceInfo::legacy_adaptive_anc_off_level)
+    }
+
+    /// Returns `true` when this device is O74 (`0x2717` / `0x50B8|0x50D7`).
+    pub fn is_o74(&self) -> bool {
+        self.cloud_device
+            .as_ref()
+            .is_some_and(CloudDeviceInfo::is_o74)
+    }
+
+    /// Returns `true` when transparency mode is supported (`!NoiseReductionVM.noTrans()`).
+    pub fn supports_transparency(&self) -> bool {
+        let fw = self.firmware_left.or(self.firmware_right);
+        self.cloud_device
+            .as_ref()
+            .and_then(|d| d.supports_transparency(fw))
+            .unwrap_or(true)
     }
 
     /// ANC depth control resolved from cloud `tws_gear`, falling back to standard 3-level buttons

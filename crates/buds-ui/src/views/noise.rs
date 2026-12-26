@@ -27,38 +27,40 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
 
     let mode_ready =
         state.initial_probe_done || state.verified_configs.contains(&config_id::NOISE_LEVEL);
+    let has_trans = state.supports_transparency();
+    let mut mode_btns = vec![segment_button_keyed(
+        "mode-anc",
+        glyphs::EARBUDS,
+        "Noise cancellation",
+        mode_ready && state.noise_mode == NoiseMode::Anc,
+        mode_ready,
+        0,
+        ctx.message(AppMessage::SetNoiseMode(NoiseMode::Anc)),
+    )];
+    if has_trans {
+        mode_btns.push(segment_button_keyed(
+            "mode-trans",
+            glyphs::TRANSPARENCY,
+            "Transparency",
+            mode_ready && state.noise_mode == NoiseMode::Transparency,
+            mode_ready,
+            1,
+            ctx.message(AppMessage::SetNoiseMode(NoiseMode::Transparency)),
+        ));
+    }
+    mode_btns.push(segment_button_keyed(
+        "mode-off",
+        glyphs::OFF,
+        "Off",
+        mode_ready && state.noise_mode == NoiseMode::Off,
+        mode_ready,
+        if has_trans { 2 } else { 1 },
+        ctx.message(AppMessage::SetNoiseMode(NoiseMode::Off)),
+    ));
     let segmented_modes = Grid::new()
-        .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
+        .columns(vec![GridLength::STAR; mode_btns.len()])
         .column_spacing(4.0)
-        .keyed_children([
-            segment_button_keyed(
-                "mode-anc",
-                glyphs::EARBUDS,
-                "Noise cancellation",
-                mode_ready && state.noise_mode == NoiseMode::Anc,
-                mode_ready,
-                0,
-                ctx.message(AppMessage::SetNoiseMode(NoiseMode::Anc)),
-            ),
-            segment_button_keyed(
-                "mode-trans",
-                glyphs::TRANSPARENCY,
-                "Transparency",
-                mode_ready && state.noise_mode == NoiseMode::Transparency,
-                mode_ready,
-                1,
-                ctx.message(AppMessage::SetNoiseMode(NoiseMode::Transparency)),
-            ),
-            segment_button_keyed(
-                "mode-off",
-                glyphs::OFF,
-                "Off",
-                mode_ready && state.noise_mode == NoiseMode::Off,
-                mode_ready,
-                2,
-                ctx.message(AppMessage::SetNoiseMode(NoiseMode::Off)),
-            ),
-        ]);
+        .keyed_children(mode_btns);
 
     let mut rows: Vec<KeyedView> = vec![
         keyed("noise-mode-hdr", section_header("Mode", true)),
@@ -135,7 +137,8 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
                 ),
             ));
         }
-    } else if state.noise_mode == NoiseMode::Transparency
+    } else if has_trans
+        && state.noise_mode == NoiseMode::Transparency
         && state.can_write_config(config_id::NOISE_LEVEL)
     {
         let mut trans_levels = state.transparency_levels();

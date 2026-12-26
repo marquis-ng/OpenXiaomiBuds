@@ -8,9 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use buds_protocol::catalog::ProductCatalog;
 
 use buds_protocol::commands::{
-    RESET_CUSTOM_EQ_VALUE, config_id, encode_preview_custom_eq_value, encode_scene_value,
-    encode_select_custom_eq_mode, encode_set_custom_eq_value, parse_bluetooth_info_96k_blocked,
-    parse_find_device, parse_fit_test_notify, parse_noise_level, parse_wear_status,
+    RESET_CUSTOM_EQ_VALUE, config_id, encode_preview_custom_eq_value, encode_scene_activate,
+    encode_scene_value, encode_select_custom_eq_mode, encode_set_custom_eq_value,
+    parse_bluetooth_info_96k_blocked, parse_find_device, parse_fit_test_notify, parse_noise_level,
+    parse_wear_status,
 };
 use buds_protocol::models::{
     CommuteMode, EqBand, EqPreset, FindTarget, FitQuality, FitTestEvent, FitTestKind, NoiseMode,
@@ -40,7 +41,7 @@ const FIT_TEST_STOP_TIMEOUT_MS: u64 = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpatialSceneSync {
     Unchanged,
-    Activate(SoundScene),
+    Activate(Option<SoundScene>),
     Clear,
 }
 
@@ -50,8 +51,8 @@ pub enum SpatialSceneSync {
 pub enum PeerClear {
     /// Standard boolean config TLV cleared with `[0]` and restored with `[1]`.
     Config(u16),
-    /// Legacy adaptive ANC (`0x0B` level `3` on / `2` off) cleared with level `2` and restored with `3`.
-    LegacyAutoNoise,
+    /// Legacy adaptive ANC (`0x0B` level `3` on / `off_level` off) cleared with `off_level` and restored with `3`.
+    LegacyAutoNoise { off_level: u8 },
 }
 
 /// Commands sent from the `WinUI` 3 UI thread to the background Bluetooth/cloud runtime.
@@ -77,6 +78,7 @@ pub enum WorkerCommand {
     },
     SetLegacyAutoNoise {
         enabled: bool,
+        off_level: u8,
         clear_peer: Option<PeerClear>,
     },
     SetWearDetection(bool),
@@ -1289,6 +1291,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
         }
         WorkerCommand::SetLegacyAutoNoise {
             enabled,
+            off_level,
             clear_peer,
         } => {
             if let Some(s) = ctx.session.as_mut() {
@@ -1296,9 +1299,9 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                     Some(PeerClear::Config(peer_id)) => {
                         s.write_verified_config(peer_id, vec![0]).await.is_ok()
                     }
-                    Some(PeerClear::LegacyAutoNoise) | None => false,
+                    Some(PeerClear::LegacyAutoNoise { .. }) | None => false,
                 };
-                let level = if enabled { 3 } else { 2 };
+                let level = if enabled { 3 } else { off_level };
                 let write_res = s.set_noise_level(NoiseMode::Anc, level).await;
                 let read_res = s.read_configs(&[config_id::NOISE_LEVEL]).await;
                 let silently_rejected = write_res.is_ok()
@@ -1372,8 +1375,8 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                     Some(PeerClear::Config(peer_id)) => {
                         s.write_verified_config(peer_id, vec![0]).await.is_ok()
                     }
-                    Some(PeerClear::LegacyAutoNoise) => {
-                        s.set_noise_level(NoiseMode::Anc, 2).await.is_ok()
+                    Some(PeerClear::LegacyAutoNoise { off_level }) => {
+                        s.set_noise_level(NoiseMode::Anc, off_level).await.is_ok()
                     }
                     None => false,
                 };
@@ -1390,7 +1393,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                         Some(PeerClear::Config(peer_id)) => {
                             let _ = s.write_verified_config(peer_id, vec![1]).await;
                         }
-                        Some(PeerClear::LegacyAutoNoise) => {
+                        Some(PeerClear::LegacyAutoNoise { .. }) => {
                             let _ = s.set_noise_level(NoiseMode::Anc, 3).await;
                         }
                         None => {}
@@ -1414,7 +1417,7 @@ async fn handle_command<F: Fn(AppMessage)>(cmd: WorkerCommand, ctx: &mut WorkerC
                     Some(PeerClear::Config(peer_id)) => {
                         read_and_emit_after_write(s, r#gen, peer_id, failed, on_msg).await;
                     }
-                    Some(PeerClear::LegacyAutoNoise) => {
+                    Some(PeerClear::LegacyAutoNoise { .. }) => {
                         read_and_emit_after_write(s, r#gen, config_id::NOISE_LEVEL, failed, on_msg)
                             .await;
                     }
@@ -1717,7 +1720,7 @@ async fn handle_audio_command<F: Fn(AppMessage)>(
                     generation,
                     message: format_write_error(
                         "update Scene rendering",
-                        "turn on Spatial audio first",
+                        "turn on Dimensional audio first",
                         &err,
                     ),
                 });
@@ -1847,20 +1850,28 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
 
     // Keep 0x0036 (Scene rendering) in sync with Spatial audio: on multi-scene buds like
     // Redmi Buds 8 Pro (P76), 0x1D alone with 0x36=[00] can leave spatial DSP inactive.
+    let spatial_silently_rejected =
+        actual_spatial.is_some_and(|actual| actual.spatial_enabled() != cfg.spatial_enabled());
     let mut scene_write_err: Option<TransportError> = None;
     if write_res.is_ok() && s.is_config_verified(config_id::SCENE_RENDERING) {
-        let target = match desired_scene {
+        let payload = match desired_scene {
             SpatialSceneSync::Activate(scene)
                 if actual_spatial.is_none_or(SpatialConfig::spatial_enabled) =>
             {
-                Some(Some(scene))
+                Some(encode_scene_activate(scene))
             }
-            SpatialSceneSync::Unchanged | SpatialSceneSync::Activate(_) => None,
-            SpatialSceneSync::Clear => Some(None),
+            SpatialSceneSync::Clear
+                if actual_spatial.is_none_or(|actual| !actual.spatial_enabled()) =>
+            {
+                Some(encode_scene_value(None))
+            }
+            SpatialSceneSync::Unchanged
+            | SpatialSceneSync::Activate(_)
+            | SpatialSceneSync::Clear => None,
         };
-        if let Some(scene_val) = target
+        if let Some(bytes) = payload
             && let Err(err) = s
-                .write_verified_config(config_id::SCENE_RENDERING, encode_scene_value(scene_val))
+                .write_verified_config(config_id::SCENE_RENDERING, bytes)
                 .await
         {
             scene_write_err = Some(err);
@@ -1871,7 +1882,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             s,
             generation,
             config_id::SCENE_RENDERING,
-            write_res.is_err() || scene_write_err.is_some(),
+            write_res.is_err() || scene_write_err.is_some() || spatial_silently_rejected,
             on_msg,
         )
         .await;
@@ -1915,7 +1926,7 @@ async fn apply_spatial_config<F: Fn(AppMessage)>(
             generation,
             message: format_write_error(
                 "update Scene rendering",
-                "turn on Spatial audio first",
+                "turn on Dimensional audio first",
                 &err,
             ),
         });
@@ -2137,12 +2148,16 @@ async fn handle_fit_notify<F: Fn(AppMessage)>(
                 && left == FitQuality::Good
                 && right == FitQuality::Good
                 && let Some(s) = ctx.session.as_mut()
-                && s.is_config_verified(config_id::PERSONALIZED_ANC)
             {
-                let _ = s
-                    .write_verified_config(config_id::PERSONALIZED_ANC, vec![0x01])
-                    .await;
-                read_and_emit(s, ctx.generation, config_id::PERSONALIZED_ANC, on_msg).await;
+                if s.is_config_verified(config_id::FIT_CAPABILITY) {
+                    read_and_emit(s, ctx.generation, config_id::FIT_CAPABILITY, on_msg).await;
+                }
+                if s.is_config_verified(config_id::PERSONALIZED_ANC) {
+                    let _ = s
+                        .write_verified_config(config_id::PERSONALIZED_ANC, vec![0x01])
+                        .await;
+                    read_and_emit(s, ctx.generation, config_id::PERSONALIZED_ANC, on_msg).await;
+                }
             }
             finish_fit_test(
                 ctx,

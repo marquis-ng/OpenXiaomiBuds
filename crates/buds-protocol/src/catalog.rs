@@ -407,6 +407,10 @@ impl CloudDeviceInfo {
     /// - `1` gear -> `Some(None)` (single fixed ANC level, no depth selector)
     /// - absent -> `None` (caller may fall back to standard 3-level buttons)
     pub fn anc_depth_control(&self) -> Option<Option<AncDepthControl>> {
+        // Matches APK `NoiseReductionVM.getNoiseReductionStr()`: L71 hides manual ANC depth options.
+        if self.is_l71() {
+            return Some(None);
+        }
         let gears = self.anc_gears()?;
         if gears.len() <= 1 {
             return Some(None);
@@ -464,6 +468,23 @@ impl CloudDeviceInfo {
             }
         }
         None
+    }
+
+    /// Returns whether transparency mode is supported (`!NoiseReductionVM.noTrans()`).
+    /// Returns `None` when `func_list` is empty (uncataloged device).
+    pub fn supports_transparency(&self, fw_version: Option<FirmwareVersion>) -> Option<bool> {
+        if self.func_list.is_empty() {
+            return None;
+        }
+        if !self.has_function(1004) && !self.has_function(1005) {
+            return Some(false);
+        }
+        if self.transparency_levels_for_fw(fw_version).is_some() {
+            return Some(true);
+        }
+        // Matches APK `getTransGears(null) == null` -> `noTrans() == true`:
+        // if `1004`/`1005` has empty gears or no extra_data at all, transparency is unavailable.
+        Some(false)
     }
 
     /// Resolves EQ presets declared in `func_id` `2006`/`2016` `extra_data`, applying any
@@ -634,22 +655,17 @@ impl CloudDeviceInfo {
             .any(|fid| self.has_function(fid)),
             config_id::GESTURE_NOISE_CYCLE => self.supports_gesture_noise_cycle(),
             config_id::NOTIFICATION_SOUND => {
-                // APK `SpatialAudioActivity.initView()` requires `has(2007)` and, on L71,
-                // `fw >= 2.5.6.4` (`isL71Ota4`); allow when `fw_version` is unknown yet so
-                // initial probing does not skip `0x003A`.
+                // APK `SpatialAudioActivity.initView()` requires `has(2007)` and
+                // `CheckUpdateUtil.isL71Ota4(fw)` (`fw >= 2.5.6.4`, applied across all models);
+                // allow when `fw_version` is unknown yet so initial probing does not skip `0x003A`.
                 self.has_function(2007)
-                    && (!self.spatial_blocks_eq()
-                        || fw_version.is_none_or(|fw| fw >= FirmwareVersion::new(2, 5, 6, 4)))
+                    && fw_version.is_none_or(|fw| fw >= FirmwareVersion::new(2, 5, 6, 4))
             }
             config_id::ADAPTIVE_SENSE => self.has_function(2008),
             config_id::SCENE_RENDERING => self.has_function(2009),
             config_id::ADAPTIVE_VOLUME => self.has_function(2017),
             config_id::ENHANCED_SOUND => self.has_function(2019),
             config_id::DOLBY_AUDIO_SPATIAL_MODE => self.spatial_audio_modes().len() > 1,
-            // APK `DolbyAudioUtils.isSendDolby`: P76 (`0x2717` / `0x50E3 | 0x50E5`) only.
-            config_id::DOLBY_AUDIO_IS_SUPPORTED => {
-                self.vid_u16() == Some(0x2717) && matches!(self.pid_u16(), Some(0x50E3 | 0x50E5))
-            }
             config_id::NOTIFICATION_VOLUME => self.supports_notification_volume(fw_version),
             config_id::VOICE_DETECTION => self.has_function(3001),
             config_id::DUAL_CONNECTION => self.has_function(3004),
@@ -750,9 +766,18 @@ impl CloudDeviceInfo {
     }
 
     /// Matches APK `DeviceVidPidTypeUtilsKt.isL71` (Xiaomi Buds 4 Pro: `0x2717` / `0x5035|0x503B`).
+    pub fn is_l71(&self) -> bool {
+        self.vid_u16() == Some(0x2717) && matches!(self.pid_u16(), Some(0x5035 | 0x503B))
+    }
+
+    /// Matches APK `DeviceVidPidTypeUtilsKt.isO74` (`0x2717` / `0x50B8|0x50D7`).
+    pub fn is_o74(&self) -> bool {
+        self.vid_u16() == Some(0x2717) && matches!(self.pid_u16(), Some(0x50B8 | 0x50D7))
+    }
+
     /// Per APK `SoundEffectActivity$initListener$5`, only L71 disables EQ when Spatial Audio is on.
     pub fn spatial_blocks_eq(&self) -> bool {
-        self.vid_u16() == Some(0x2717) && matches!(self.pid_u16(), Some(0x5035 | 0x503B))
+        self.is_l71()
     }
 
     /// Matches APK `SpatialAudioVM.isNotSupport96K()`:
@@ -807,7 +832,7 @@ impl CloudDeviceInfo {
     }
 
     /// Matches APK `NoiseReductionVM.isAutoNoiseForOldStyle()` (`L76`, `L77`, `K73`, `K73a`, `L77s`):
-    /// toggles Adaptive ANC via `0x0B` level `3` (on) / `2` (off) instead of `0x0025`.
+    /// toggles Adaptive ANC via `0x0B` level `3` (on) / off-level (`2` or `5`) instead of `0x0025`.
     pub fn uses_legacy_adaptive_anc(&self) -> bool {
         matches!(
             (self.vid_u16(), self.pid_u16()),
@@ -817,6 +842,12 @@ impl CloudDeviceInfo {
                     Some(0x5034 | 0x5037 | 0x5038 | 0x505D | 0x5025 | 0x502D)
                 )
         )
+    }
+
+    /// Wire level sent on `0x0B` (`NOISE_LEVEL`) when turning legacy Adaptive ANC off.
+    /// Matches APK `NoiseReductionVM.setAutoNoise()`: `2` when `func_id 1002` is present, else `5`.
+    pub fn legacy_adaptive_anc_off_level(&self) -> u8 {
+        if self.has_function(1002) { 2 } else { 5 }
     }
 
     /// Returns the cloud-declared `click_action` codes for `gesture` if present in `func_list`.
@@ -1342,31 +1373,30 @@ mod tests {
         );
         // 2002 isNotSupportAptxAdaptive96k
         assert!(dev.spatial_blocked_by_96k());
-        // 2007 requires fw >= 2.5.6.4 on L71 only; non-L71 models are not gated by L71's OTA4 version
+        // 2007 requires fw >= 2.5.6.4 across all models (APK `CheckUpdateUtil.isL71Ota4(fw)`)
         assert_eq!(
-            dev.allows_config_for_fw(
-                config_id::NOTIFICATION_SOUND,
-                Some(FirmwareVersion::new(2, 5, 6, 3))
-            ),
+            dev.allows_config_for_fw(config_id::NOTIFICATION_SOUND, None),
             Some(true)
         );
-        let mut l71_2007 = dev.clone();
-        l71_2007.vid = "2717".to_string();
-        l71_2007.pid = "503b".to_string();
         assert_eq!(
-            l71_2007.allows_config_for_fw(
+            dev.allows_config_for_fw(
                 config_id::NOTIFICATION_SOUND,
                 Some(FirmwareVersion::new(2, 5, 6, 3))
             ),
             Some(false)
         );
         assert_eq!(
-            l71_2007.allows_config_for_fw(
+            dev.allows_config_for_fw(
                 config_id::NOTIFICATION_SOUND,
                 Some(FirmwareVersion::new(2, 5, 6, 4))
             ),
             Some(true)
         );
+        // L71 suppresses ANC depth control
+        let mut l71 = dev.clone();
+        l71.vid = "2717".to_string();
+        l71.pid = "503b".to_string();
+        assert_eq!(l71.anc_depth_control(), Some(None));
         // 2020 mode.len() > 1
         assert_eq!(
             dev.spatial_audio_modes(),
@@ -1376,11 +1406,9 @@ mod tests {
             dev.allows_config(config_id::DOLBY_AUDIO_SPATIAL_MODE),
             Some(true)
         );
-        // 0x0076 is P76-only
-        assert_eq!(
-            dev.allows_config(config_id::DOLBY_AUDIO_IS_SUPPORTED),
-            Some(false)
-        );
+        // Transparency supported when 1004 has gears; legacy off-level is 5 without 1002
+        assert_eq!(dev.supports_transparency(None), Some(true));
+        assert_eq!(dev.legacy_adaptive_anc_off_level(), 5);
         // 2021 fwVer gate: true when fw is None (so initial probe reads 0x00A1), false below 2.1.0.0, true at >= 2.1.0.0
         assert_eq!(
             dev.allows_config_for_fw(config_id::NOTIFICATION_VOLUME, None),
@@ -1474,5 +1502,51 @@ mod tests {
             catalog.products[0].allows_config_for_fw(config_id::CUSTOM_EQ, None),
             None
         );
+    }
+
+    #[test]
+    fn no_trans_legacy_off_level_o74_and_personalized_anc_gates() {
+        let no_trans_dev = CloudDeviceInfo {
+            vid: "2717".into(),
+            pid: "50B8".into(),
+            func_list: vec![
+                DeviceFunction {
+                    func_id: 1002,
+                    group_id: 0,
+                    extra_data: None,
+                },
+                DeviceFunction {
+                    func_id: 3012,
+                    group_id: 0,
+                    extra_data: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(no_trans_dev.is_o74());
+        assert_eq!(no_trans_dev.supports_transparency(None), Some(false));
+        assert_eq!(no_trans_dev.legacy_adaptive_anc_off_level(), 2);
+        // APK gates Personalized ANC switch visibility on 3012 alone;
+        // the ear-canal fit-test dialog is gated separately on 3013.
+        assert_eq!(
+            no_trans_dev.allows_config(config_id::PERSONALIZED_ANC),
+            Some(true)
+        );
+        assert_eq!(
+            no_trans_dev.allows_config(config_id::EAR_FIT_TEST),
+            Some(false)
+        );
+
+        let mut with_3013 = no_trans_dev;
+        with_3013.func_list.push(DeviceFunction {
+            func_id: 3013,
+            group_id: 0,
+            extra_data: None,
+        });
+        assert_eq!(
+            with_3013.allows_config(config_id::PERSONALIZED_ANC),
+            Some(true)
+        );
+        assert_eq!(with_3013.allows_config(config_id::EAR_FIT_TEST), Some(true));
     }
 }

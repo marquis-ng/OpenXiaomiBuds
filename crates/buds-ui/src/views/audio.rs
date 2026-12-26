@@ -102,8 +102,12 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         rows.push(keyed("audio-eq-card", settings_card_group(eq_card_rows)));
     }
 
+    let mut modes = state.spatial_audio_modes();
+    let show_audio_mode =
+        modes.len() > 1 && state.can_write_config(config_id::DOLBY_AUDIO_SPATIAL_MODE);
     let has_dimensional = state.can_write_config(config_id::VIRTUAL_SURROUND)
         || state.can_write_config(config_id::SPATIAL_AUDIO)
+        || show_audio_mode
         || state.can_write_config(config_id::SCENE_RENDERING)
         || state.can_write_config(config_id::NOTIFICATION_SOUND)
         || state.can_write_config(config_id::NOTIFICATION_VOLUME);
@@ -146,9 +150,7 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     let spatial_on = state.spatial.spatial_enabled();
     let is_xiaomi_mode = state.spatial_audio_mode == SpatialAudioMode::Xiaomi;
 
-    let mut modes = state.spatial_audio_modes();
-    if spatial_on && modes.len() > 1 && state.can_write_config(config_id::DOLBY_AUDIO_SPATIAL_MODE)
-    {
+    if show_audio_mode {
         if !modes.contains(&state.spatial_audio_mode) {
             modes.push(state.spatial_audio_mode);
         }
@@ -314,12 +316,23 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     }
 
     if state.can_write_config(config_id::ENHANCED_SOUND) {
+        let (title, subtitle) = if state.is_o74() {
+            (
+                "Adaptive volume",
+                "Automatically adjust volume based on your surroundings",
+            )
+        } else {
+            (
+                "Enhanced sound",
+                "Automatically adjust sound based on your surroundings",
+            )
+        };
         rows.push(keyed(
             format!("audio-enhanced-sound-{}", state.toggle_revert_gen),
             settings_toggle_row(
                 glyphs::ENHANCED_SOUND,
-                "Enhanced sound",
-                "Automatically adjust sound based on your surroundings",
+                title,
+                subtitle,
                 state.enhanced_sound,
                 true,
                 bool_config_callback(ctx, config_id::ENHANCED_SOUND),
