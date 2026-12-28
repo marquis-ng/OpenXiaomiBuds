@@ -22,17 +22,17 @@ use windows::Win32::UI::Shell::{
     RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, EnumWindows, GetClassNameW,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    HCBT_ACTIVATE, HCBT_CREATEWND, HHOOK, HICON, IDI_APPLICATION, IMAGE_ICON, IsIconic,
-    IsWindowVisible, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadIconW, LoadImageW, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMINNOACTIVE, SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW,
-    ShowWindow, ShowWindowAsync, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, UnhookWindowsHookEx, WH_CBT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SHOWWINDOW,
-    WNDCLASSW,
+    AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu,
+    EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, HCBT_ACTIVATE, HCBT_CREATEWND, HHOOK, HICON, IDI_APPLICATION,
+    IMAGE_ICON, IsIconic, IsWindowVisible, KillTimer, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadIconW,
+    LoadImageW, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, ShowWindowAsync, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_CBT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP,
+    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SHOWWINDOW, WM_TIMER, WNDCLASSW,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -48,6 +48,10 @@ const WM_MAIN_HIDE: u32 = WM_APP + 6;
 const HOTKEY_NOISE_CYCLE_ID: i32 = 1;
 
 const TRAY_ICON_ID: u32 = 1;
+const TRAY_RETRY_TIMER_ID: usize = 1;
+const TRAY_RETRY_FAST_MS: u32 = 1_500;
+const TRAY_RETRY_SLOW_MS: u32 = 5_000;
+const TRAY_RETRY_FAST_LIMIT: u32 = 20;
 const IDM_OPEN: usize = 1001;
 const IDM_QUIT: usize = 1002;
 const MAIN_SUBCLASS_ID: usize = 0x4F58_4254;
@@ -147,8 +151,22 @@ struct TrayShared {
     background_enabled: AtomicBool,
     force_exit: AtomicBool,
     main_hwnd: AtomicIsize,
+    tray_hwnd: AtomicIsize,
     hotkey: Mutex<Option<ShortcutBinding>>,
     on_msg: Arc<dyn Fn(AppMessage) + Send + Sync>,
+}
+
+impl TrayShared {
+    fn post_tray_message(&self, msg: u32) {
+        let raw = self.tray_hwnd.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: `hwnd` is the tray worker's hidden top-level window; `PostMessageW` is thread-safe.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +181,7 @@ struct TrayWindowState {
     icon: HICON,
     owns_icon: bool,
     tray_added: bool,
+    retry_attempts: Option<u32>,
     hotkey_registered: bool,
     taskbar_created_msg: u32,
     menu_state: MenuState,
@@ -172,7 +191,6 @@ struct TrayWindowState {
 /// Manages the background Win32 tray thread and main-window close-to-tray subclass.
 pub struct TrayController {
     shared: Arc<TrayShared>,
-    tray_hwnd: Arc<AtomicIsize>,
     main_hooked: AtomicBool,
     worker: Option<JoinHandle<()>>,
 }
@@ -191,21 +209,19 @@ impl TrayController {
             background_enabled: AtomicBool::new(initial_enabled),
             force_exit: AtomicBool::new(false),
             main_hwnd: AtomicIsize::new(0),
+            tray_hwnd: AtomicIsize::new(0),
             hotkey: Mutex::new(initial_hotkey),
             on_msg: Arc::new(on_msg),
         });
-        let tray_hwnd = Arc::new(AtomicIsize::new(0));
         let worker_shared = Arc::clone(&shared);
-        let worker_hwnd = Arc::clone(&tray_hwnd);
 
         let worker = std::thread::Builder::new()
             .name("buds-tray-worker".into())
-            .spawn(move || run_tray_thread(worker_shared, &worker_hwnd, icon_path.as_deref()))
+            .spawn(move || run_tray_thread(worker_shared, icon_path.as_deref()))
             .ok();
 
         Self {
             shared,
-            tray_hwnd,
             main_hooked: AtomicBool::new(false),
             worker,
         }
@@ -236,14 +252,7 @@ impl TrayController {
     }
 
     fn post_worker_message(&self, msg: u32) {
-        let raw = self.tray_hwnd.load(Ordering::SeqCst);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut core::ffi::c_void);
-            // SAFETY: `hwnd` is the tray worker's hidden top-level window; `PostMessageW` is thread-safe.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.shared.post_tray_message(msg);
     }
 
     /// Hooks the process's main `WinUI` 3 window on the UI thread to intercept `WM_CLOSE`.
@@ -275,7 +284,8 @@ impl TrayController {
         self.main_hooked.store(true, Ordering::Release);
 
         if start_minimized {
-            let cmd = if self.shared.background_enabled.load(Ordering::Acquire) {
+            let hide_to_tray = self.shared.background_enabled.load(Ordering::Acquire);
+            let cmd = if hide_to_tray {
                 SW_HIDE
             } else {
                 SW_SHOWMINNOACTIVE
@@ -283,6 +293,9 @@ impl TrayController {
             // SAFETY: `hwnd` is our own valid main window handle on the UI thread.
             unsafe {
                 let _ = ShowWindow(hwnd, cmd);
+            }
+            if hide_to_tray {
+                self.post_worker_message(WM_SYNC_TRAY);
             }
         }
         disarm_startup_cloak();
@@ -295,14 +308,7 @@ impl Drop for TrayController {
     fn drop(&mut self) {
         disarm_startup_cloak();
         self.shared.force_exit.store(true, Ordering::SeqCst);
-        let raw = self.tray_hwnd.load(Ordering::SeqCst);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut core::ffi::c_void);
-            // SAFETY: `PostMessageW` is thread-safe for signaling the tray message loop to exit.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_QUIT_WORKER, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.shared.post_tray_message(WM_QUIT_WORKER);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -386,6 +392,7 @@ unsafe extern "system" fn main_window_subclass(
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            shared.post_tray_message(WM_SYNC_TRAY);
             (shared.on_msg)(AppMessage::EnteredBackground);
             return LRESULT(0);
         }
@@ -478,6 +485,29 @@ fn notify_icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     }
 }
 
+fn stop_retry_timer(hwnd: HWND, state: &mut TrayWindowState) {
+    if state.retry_attempts.take().is_some() {
+        // SAFETY: `hwnd` owns `TRAY_RETRY_TIMER_ID` on this thread.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+        }
+    }
+}
+
+fn arm_retry_timer(hwnd: HWND, state: &mut TrayWindowState) {
+    let attempts = state.retry_attempts.unwrap_or(0).saturating_add(1);
+    let interval_ms = if attempts <= TRAY_RETRY_FAST_LIMIT {
+        TRAY_RETRY_FAST_MS
+    } else {
+        TRAY_RETRY_SLOW_MS
+    };
+    // SAFETY: `hwnd` is owned by this thread; `SetTimer` replaces any existing timer with the same ID.
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TRAY_RETRY_TIMER_ID, interval_ms, None);
+    }
+    state.retry_attempts = Some(attempts);
+}
+
 fn sync_tray_icon(hwnd: HWND, state_ptr: *mut TrayWindowState) {
     // SAFETY: Short borrow with no Win32 IPC calls inside; dropped before `Shell_NotifyIconW`.
     let (want_icon, tray_added, icon) = unsafe {
@@ -498,11 +528,23 @@ fn sync_tray_icon(hwnd: HWND, state_ptr: *mut TrayWindowState) {
         if live_ptr == state_ptr {
             // SAFETY: Still live on this thread with no aliasing borrow.
             unsafe {
-                (*state_ptr).tray_added = added;
+                let state = &mut *state_ptr;
+                state.tray_added = added;
+                if added {
+                    stop_retry_timer(hwnd, state);
+                } else {
+                    arm_retry_timer(hwnd, state);
+                }
             }
         }
-    } else if !want_icon && tray_added {
-        remove_tray_icon(hwnd, state_ptr);
+    } else if !want_icon {
+        // SAFETY: Single-threaded window procedure owns `state_ptr`.
+        unsafe {
+            stop_retry_timer(hwnd, &mut *state_ptr);
+        }
+        if tray_added {
+            remove_tray_icon(hwnd, state_ptr);
+        }
     }
 }
 
@@ -699,6 +741,44 @@ fn show_context_menu(tray_hwnd: HWND, shared: &Arc<TrayShared>) {
     }
 }
 
+fn handle_tray_icon_event(hwnd: HWND, state_ptr: *mut TrayWindowState, lparam: LPARAM) {
+    let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
+    if event == WM_LBUTTONUP {
+        // SAFETY: `GetDoubleClickTime` has no preconditions and returns the system interval in ms.
+        let dbl_ms = u64::from(unsafe { GetDoubleClickTime() }).max(200);
+        // SAFETY: Single-threaded message loop; borrow is dropped before Win32 calls.
+        let shared_to_toggle = unsafe {
+            let state = &mut *state_ptr;
+            if state
+                .last_toggle_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(dbl_ms))
+            {
+                state.last_toggle_at = Some(Instant::now());
+                Some(Arc::clone(&state.shared))
+            } else {
+                None
+            }
+        };
+        if let Some(shared) = shared_to_toggle {
+            toggle_main_window(hwnd, &shared);
+        }
+    } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+        // SAFETY: Single-threaded message loop; borrow is dropped before `show_context_menu`.
+        let shared_for_menu = unsafe {
+            let state = &mut *state_ptr;
+            if state.menu_state == MenuState::Idle {
+                state.menu_state = MenuState::Open;
+                Some(Arc::clone(&state.shared))
+            } else {
+                None
+            }
+        };
+        if let Some(shared) = shared_for_menu {
+            show_context_menu(hwnd, &shared);
+        }
+    }
+}
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -709,44 +789,10 @@ unsafe extern "system" fn tray_wnd_proc(
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
     if !state_ptr.is_null() {
         if msg == WM_TRAY_ICON {
-            let event = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
-            if event == WM_LBUTTONUP {
-                // SAFETY: `GetDoubleClickTime` has no preconditions and returns the system interval in ms.
-                let dbl_ms = u64::from(unsafe { GetDoubleClickTime() }).max(200);
-                // SAFETY: Single-threaded message loop; borrow is dropped before Win32 calls.
-                let shared_to_toggle = unsafe {
-                    let state = &mut *state_ptr;
-                    if state
-                        .last_toggle_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(dbl_ms))
-                    {
-                        state.last_toggle_at = Some(Instant::now());
-                        Some(Arc::clone(&state.shared))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(shared) = shared_to_toggle {
-                    toggle_main_window(hwnd, &shared);
-                }
-            } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                // SAFETY: Single-threaded message loop; borrow is dropped before `show_context_menu`.
-                let shared_for_menu = unsafe {
-                    let state = &mut *state_ptr;
-                    if state.menu_state == MenuState::Idle {
-                        state.menu_state = MenuState::Open;
-                        Some(Arc::clone(&state.shared))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(shared) = shared_for_menu {
-                    show_context_menu(hwnd, &shared);
-                }
-            }
+            handle_tray_icon_event(hwnd, state_ptr, lparam);
             return LRESULT(0);
         }
-        if msg == WM_SYNC_TRAY {
+        if msg == WM_SYNC_TRAY || (msg == WM_TIMER && wparam.0 == TRAY_RETRY_TIMER_ID) {
             sync_tray_icon(hwnd, state_ptr);
             return LRESULT(0);
         }
@@ -777,6 +823,7 @@ unsafe extern "system" fn tray_wnd_proc(
             let menu_open = unsafe {
                 let state = &mut *state_ptr;
                 if state.menu_state == MenuState::Idle {
+                    stop_retry_timer(hwnd, state);
                     unregister_hotkey(hwnd, state);
                     false
                 } else {
@@ -802,6 +849,7 @@ unsafe extern "system" fn tray_wnd_proc(
         if msg == WM_NCDESTROY {
             // SAFETY: Short borrow for hotkey cleanup; dropped before `remove_tray_icon` and `Box::from_raw`.
             unsafe {
+                stop_retry_timer(hwnd, &mut *state_ptr);
                 unregister_hotkey(hwnd, &mut *state_ptr);
             }
             remove_tray_icon(hwnd, state_ptr);
@@ -822,7 +870,7 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_path: Option<&str>) {
+fn run_tray_thread(shared: Arc<TrayShared>, icon_path: Option<&str>) {
     let class_name = w!("OpenXiaomiBudsTrayHost");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wnd_proc),
@@ -859,12 +907,20 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
     let (icon, owns_icon) = load_tray_icon(icon_path);
     // SAFETY: Constant NUL-terminated shell broadcast message name.
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    if taskbar_created_msg != 0 {
+        // Allow `TaskbarCreated` broadcasts through UIPI if the app ever runs elevated.
+        // SAFETY: `hwnd` is a valid window owned by this thread.
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created_msg, MSGFLT_ALLOW, None);
+        }
+    }
     let shared_for_exit = Arc::clone(&shared);
     let state = Box::new(TrayWindowState {
         shared,
         icon,
         owns_icon,
         tray_added: false,
+        retry_attempts: None,
         hotkey_registered: false,
         taskbar_created_msg,
         menu_state: MenuState::Idle,
@@ -877,7 +933,9 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
     }
     // Publish `hwnd` before checking `force_exit` and initial sync so `TrayController::drop`
     // either observes `hwnd` and posts `WM_QUIT_WORKER` or we observe `force_exit` below.
-    tray_hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
+    shared_for_exit
+        .tray_hwnd
+        .store(hwnd.0 as isize, Ordering::SeqCst);
     if shared_for_exit.force_exit.load(Ordering::SeqCst) {
         // SAFETY: Reclaims `state_ptr` via `WM_NCDESTROY` and posts `WM_QUIT`.
         unsafe {
@@ -905,5 +963,5 @@ fn run_tray_thread(shared: Arc<TrayShared>, tray_hwnd_slot: &AtomicIsize, icon_p
             DispatchMessageW(&raw const msg);
         }
     }
-    tray_hwnd_slot.store(0, Ordering::Release);
+    shared_for_exit.tray_hwnd.store(0, Ordering::Release);
 }
