@@ -860,6 +860,7 @@ pub enum AppMessage {
     #[cfg(windows)]
     ShortcutKeyPressed(KeyEventInfo),
     SetLowBatteryNotifications(bool),
+    SetKeepConnectedInBackground(bool),
     ClearCache,
     CacheCleared(Result<(), String>),
 

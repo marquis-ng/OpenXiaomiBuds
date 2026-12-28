@@ -67,10 +67,51 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
     ));
 
     rows.push(keyed(
+        "app-settings-keep-connected",
+        settings_toggle_row(
+            glyphs::DUAL_CONNECTION,
+            "Keep connected in background",
+            "May prevent other companion apps from connecting while running in the background",
+            prefs.keep_connected_in_background,
+            true,
+            ctx.callback(AppMessage::SetKeepConnectedInBackground),
+        ),
+    ));
+
+    rows.push(keyed(
         "app-settings-shortcuts-hdr",
         section_header("Shortcuts", false),
     ));
 
+    rows.push(keyed("app-settings-shortcut", shortcut_row(prefs, ctx)));
+
+    rows.push(keyed(
+        "app-settings-storage-hdr",
+        section_header("Storage", false),
+    ));
+
+    let clear_btn = Button::new()
+        .content("Clear cache")
+        .horizontal_alignment(HorizontalAlignment::Right)
+        .vertical_alignment(VerticalAlignment::Center)
+        .grid_column(2)
+        .on_click(ctx.message(AppMessage::ClearCache));
+
+    rows.push(keyed(
+        "app-settings-clear-cache",
+        settings_card(settings_icon_row(
+            glyphs::DELETE,
+            "Cached product data",
+            "Remove the locally cached product catalog, device metadata, and downloaded earphone images",
+            true,
+            clear_btn,
+        )),
+    ));
+
+    TabBody::Scrollable(rows)
+}
+
+fn shortcut_row(prefs: &crate::prefs::AppPrefs, ctx: &mut ViewContext<BudsDashboard>) -> View {
     let mut shortcut_right: Vec<View> = Vec::new();
     if let Some(binding) = prefs.active_noise_shortcut() {
         for key in binding.key_labels() {
@@ -108,39 +149,11 @@ pub(crate) fn render(state: &AppState, ctx: &mut ViewContext<BudsDashboard>) -> 
         .grid_column(2)
         .children(shortcut_right);
 
-    rows.push(keyed(
-        "app-settings-shortcut",
-        settings_card(settings_icon_row(
-            glyphs::KEYBOARD,
-            "Cycle noise control",
-            "Switch between noise control modes from anywhere",
-            true,
-            shortcut_controls,
-        )),
-    ));
-
-    rows.push(keyed(
-        "app-settings-storage-hdr",
-        section_header("Storage", false),
-    ));
-
-    let clear_btn = Button::new()
-        .content("Clear cache")
-        .horizontal_alignment(HorizontalAlignment::Right)
-        .vertical_alignment(VerticalAlignment::Center)
-        .grid_column(2)
-        .on_click(ctx.message(AppMessage::ClearCache));
-
-    rows.push(keyed(
-        "app-settings-clear-cache",
-        settings_card(settings_icon_row(
-            glyphs::DELETE,
-            "Cached product data",
-            "Remove the locally cached product catalog, device metadata, and downloaded earphone images",
-            true,
-            clear_btn,
-        )),
-    ));
-
-    TabBody::Scrollable(rows)
+    settings_card(settings_icon_row(
+        glyphs::KEYBOARD,
+        "Cycle noise control",
+        "Switch between noise control modes from anywhere",
+        true,
+        shortcut_controls,
+    ))
 }

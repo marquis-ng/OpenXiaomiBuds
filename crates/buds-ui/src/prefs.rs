@@ -136,12 +136,16 @@ pub struct AppPrefs {
     pub noise_shortcut: Option<ShortcutBinding>,
     #[serde(default)]
     pub low_battery_notifications: bool,
+    #[serde(default)]
+    pub keep_connected_in_background: bool,
 }
 
 impl AppPrefs {
     /// Returns `true` when any background feature requires keeping the app alive in the tray.
     pub fn needs_background(&self) -> bool {
-        self.active_noise_shortcut().is_some() || self.low_battery_notifications
+        self.active_noise_shortcut().is_some()
+            || self.low_battery_notifications
+            || self.keep_connected_in_background
     }
 
     /// Returns the active global noise-control shortcut if set and valid.
@@ -405,5 +409,12 @@ mod tests {
             back.low_battery_notifications,
             prefs.low_battery_notifications
         );
+        assert!(!back.keep_connected_in_background);
+
+        prefs.keep_connected_in_background = true;
+        assert!(prefs.needs_background());
+        let json2 = serde_json::to_string(&prefs).unwrap();
+        let back2: AppPrefs = serde_json::from_str(&json2).unwrap();
+        assert!(back2.keep_connected_in_background);
     }
 }

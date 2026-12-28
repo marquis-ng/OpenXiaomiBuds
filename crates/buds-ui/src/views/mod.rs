@@ -589,6 +589,7 @@ impl BudsDashboard {
     fn sync_tray_background(&self) {
         if let Some(tray) = &self.tray {
             let bg_needed = self.state.prefs.low_battery_notifications
+                || self.state.prefs.keep_connected_in_background
                 || (self.state.prefs.active_noise_shortcut().is_some() && !self.hotkey_reg_failed);
             tray.set_background_enabled(bg_needed);
             let editing_shortcut =
@@ -694,7 +695,7 @@ impl BudsDashboard {
                 self.send_worker(WorkerCommand::SetNoiseMode(next));
             }
         }
-        if self.in_background {
+        if self.in_background && !self.state.prefs.keep_connected_in_background {
             self.arm_bg_idle_disconnect(ctx);
         }
     }
@@ -763,7 +764,9 @@ impl BudsDashboard {
             return;
         }
         self.in_background = true;
-        self.disconnect_to_idle();
+        if !self.state.prefs.keep_connected_in_background {
+            self.disconnect_to_idle();
+        }
     }
 
     fn enter_foreground(&mut self) {
@@ -1039,6 +1042,22 @@ impl BudsDashboard {
                 self.state.prefs.save();
                 self.sync_tray_background();
             }
+            AppMessage::SetKeepConnectedInBackground(enabled) => {
+                if self.state.prefs.keep_connected_in_background == enabled {
+                    return;
+                }
+                self.state.prefs.keep_connected_in_background = enabled;
+                self.state.prefs.save();
+                self.sync_tray_background();
+                if enabled {
+                    self.cancel_bg_idle_disconnect();
+                } else if self.in_background
+                    && self.state.is_connected()
+                    && self.pending_hotkey_cycles == 0
+                {
+                    self.arm_bg_idle_disconnect(ctx);
+                }
+            }
             AppMessage::HookMainWindow => {
                 let hooked = self
                     .tray
@@ -1063,6 +1082,7 @@ impl BudsDashboard {
                 self.hotkey_reg_failed = true;
                 self.sync_tray_background();
                 if !self.state.prefs.low_battery_notifications
+                    && !self.state.prefs.keep_connected_in_background
                     && (self.in_background || self.start_minimized)
                 {
                     self.start_minimized = false;
@@ -1087,6 +1107,7 @@ impl BudsDashboard {
             AppMessage::BackgroundIdleDisconnect(idle_gen) => {
                 if idle_gen == self.bg_idle_gen
                     && self.in_background
+                    && !self.state.prefs.keep_connected_in_background
                     && self.pending_hotkey_cycles == 0
                 {
                     self.disconnect_to_idle();
@@ -2116,7 +2137,10 @@ impl BudsDashboard {
                         self.maybe_notify_low_battery(&key, &name, bat);
                     }
                 }
-                if self.in_background && self.pending_hotkey_cycles > 0 {
+                if self.in_background
+                    && !self.state.prefs.keep_connected_in_background
+                    && self.pending_hotkey_cycles > 0
+                {
                     self.arm_bg_idle_disconnect(ctx);
                 }
             }
