@@ -79,3 +79,26 @@ jobs:
           name: OpenXiaomiBuds-installer
           path: target/installer/OpenXiaomiBuds-Setup.exe
           if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(date -u +%Y%m%d)
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            release/OpenXiaomiBuds-win64-portable.zip \
+            release/OpenXiaomiBuds-Setup.exe
