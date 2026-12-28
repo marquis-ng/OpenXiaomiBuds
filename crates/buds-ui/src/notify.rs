@@ -2,7 +2,7 @@
 //!
 //! Follows Apple `AirPods` (`20%` / `10%` / `5%` descending tiers) and Google Fast Pair
 //! (re-reminding on later reconnects with a cooldown, replacing stale notifications in place
-//! via per-device toast `Tag`) while holding zero persistent `MiWear` sessions in the background.
+//! via per-device toast `Tag`) without requiring a persistent `MiWear` session in the background.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

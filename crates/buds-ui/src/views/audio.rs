@@ -4,7 +4,7 @@
 //! - Selecting `Custom` reveals the vertical Custom EQ (`0x37`) graphic equalizer (10 bands by
 //!   default, horizontally scrollable when a model exposes >10 bands) + Reset
 //! - Dimensional audio (`0x1D`/`0x1E`), Audio mode (`0x68`), Head tracking, Scene rendering (`0x36`),
-//!   Immersive sound (`0x24`), Notification sound (`0x3A`), Notification sound volume (`0xA1`)
+//!   Immersive sound (`0x24`), Immersive sound prompts (`0x3A`), Notification sound volume (`0xA1`)
 //! - Adaptive audio: Adaptive sound (`0x29`), Adaptive volume (`0x48`), Enhanced sound (`0x59`)
 
 use buds_protocol::commands::config_id;
